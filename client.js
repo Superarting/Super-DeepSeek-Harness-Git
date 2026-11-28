@@ -13,13 +13,13 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const STAGE_ZH = {
-      start: '准备中', collect: '收集文件', blobs: '上传/下载文件', 'tree-read': '读取远端树',
+      start: '准备中', collect: '收集文件', base: '读取远端提交', blobs: '上传/下载文件', 'tree-read': '读取远端树',
       tree: '构建目录树', commit: '创建提交', ref: '更新分支', download: '下载文件',
       deps: '安装依赖', plan: '分析依赖', rewrite: '写入清单', pnpm: 'pnpm install',
       done: '完成', error: '出错', cancelled: '已停止',
     }
     const STAGE_EN = {
-      start: 'Preparing', collect: 'Collecting', blobs: 'Transferring', 'tree-read': 'Reading remote',
+      start: 'Preparing', collect: 'Collecting', base: 'Reading remote tip', blobs: 'Transferring', 'tree-read': 'Reading remote',
       tree: 'Building tree', commit: 'Committing', ref: 'Updating ref', download: 'Downloading',
       deps: 'Installing deps', plan: 'Planning', rewrite: 'Rewriting manifest', pnpm: 'pnpm install',
       done: 'Done', error: 'Error', cancelled: 'Stopped',
@@ -46,8 +46,9 @@ window.__ModuleLoader__.load({
         thisMachine: 'This machine',
         noMachines: 'No machine snapshots yet — push from a machine first.',
         restoringFrom: 'Updating local from "{m}"… {p}%',
-        syncing: 'Pushing… {p}% · {s}',
-        restoring: 'Updating local… {p}% · {s}',
+        syncing: 'Pushing… {p}% · {s}{c}',
+        restoring: 'Updating local… {p}% · {s}{c}',
+        progressCount: ' · {d}/{t}',
         pushDone: 'Pushed to GitHub ✓',
         pushDoneSummary: 'Pushed ✓ · up {u} · same {s} · del {d} · legacy {l}',
         cleanRebuild: 'Clear repo snapshot',
@@ -148,8 +149,9 @@ window.__ModuleLoader__.load({
         thisMachine: '本机',
         noMachines: '仓库中还没有任何机器快照，请先在某台机器上「推送到云端」。',
         restoringFrom: '正在从「{m}」更新本地… {p}%',
-        syncing: '推送中… {p}% · {s}',
-        restoring: '更新本地… {p}% · {s}',
+        syncing: '推送中… {p}% · {s}{c}',
+        restoring: '更新本地… {p}% · {s}{c}',
+        progressCount: ' · {d}/{t}',
         pushDone: '已推送到 GitHub ✓',
         pushDoneSummary: '已推送 ✓ · 上传 {u} · 未变 {s} · 清理 {d} · 旧残留 {l}',
         cleanRebuild: '清空仓快照',
@@ -745,14 +747,16 @@ window.__ModuleLoader__.load({
             }, t('stop'))),
           peerHint && h('div', { style: S.warn }, t('peerHint')),
           active !== undefined && h('div', { style: S.progress }, h('i', { style: S.progressFill(active.percent) })),
-          active !== undefined && h('div', { style: S.remote }, (push.running
-            ? t('syncing', { p: push.percent, s: stageLabel(push.stage) })
-            : depsProg.running
-              ? t('depsInstalling', { p: depsProg.percent, s: stageLabel(depsProg.stage) })
-              : (lastRestoreSource
-                  ? `${t('restoringFrom', { m: lastRestoreSource, p: pull.percent })} · ${stageLabel(pull.stage)}`
-                  : t('restoring', { p: pull.percent, s: stageLabel(pull.stage) })))),
-          busy === 'pull' && !active && h('div', { style: S.remote }, t('restoring', { p: 1, s: stageLabel('start') })),
+          active !== undefined && h('div', { style: S.remote }, (() => {
+            const count = (active.total > 0)
+              ? t('progressCount', { d: active.done ?? 0, t: active.total })
+              : ''
+            if (push.running) return t('syncing', { p: push.percent, s: stageLabel(push.stage), c: count })
+            if (depsProg.running) return t('depsInstalling', { p: depsProg.percent, s: stageLabel(depsProg.stage) })
+            if (lastRestoreSource) return `${t('restoringFrom', { m: lastRestoreSource, p: pull.percent })} · ${stageLabel(pull.stage)}${count}`
+            return t('restoring', { p: pull.percent, s: stageLabel(pull.stage), c: count })
+          })()),
+          busy === 'pull' && !active && h('div', { style: S.remote }, t('restoring', { p: 1, s: stageLabel('start'), c: '' })),
           busy === 'diff' && h('div', { style: S.remote }, t('scanning')),
           account?.invalid === true && h('div', { style: S.msgErr }, t('tokenExpired')),
           h(MsgBanner, { msg, onClose: () => setMsg(undefined) }),

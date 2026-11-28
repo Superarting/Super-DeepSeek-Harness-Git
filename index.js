@@ -34,7 +34,8 @@ const API = 'https://api.github.com'
 const MAX_BLOB_BYTES = 80 * 1024 * 1024
 const DISCOVER_MAX = 40
 /** Concurrent GitHub blob upload/download workers (keeps API usable without hammering). */
-const TRANSFER_CONCURRENCY = 8
+const TRANSFER_CONCURRENCY = 4
+const REQUEST_TIMEOUT_MS = 90_000
 const SHA_CACHE_FILE = `${NS}/sha-cache.json`
 
 export const Config = Schema.object({
@@ -416,12 +417,69 @@ function makeAbortError(message = '已停止') {
   return err
 }
 
+function makeTimeoutError(label = '') {
+  const err = new Error(label ? `GitHub 请求超时 @ ${label}` : 'GitHub 请求超时')
+  err.name = 'TimeoutError'
+  return err
+}
+
 function throwIfAborted(signal) {
   if (signal?.aborted) throw makeAbortError()
 }
 
+function isTimeoutError(error) {
+  const msg = String(error?.message ?? error ?? '')
+  return error?.name === 'TimeoutError'
+    || /timeout|timed out|请求超时/i.test(msg)
+}
+
 function isAbortError(error) {
+  if (isTimeoutError(error)) return false
   return error?.name === 'AbortError' || /已停止|aborted|AbortError/i.test(String(error?.message ?? error ?? ''))
+}
+
+/** AbortSignal.timeout polyfill — official DSH Electron may miss newer APIs. */
+function timeoutSignal(ms, label = '') {
+  if (typeof AbortSignal?.timeout === 'function') {
+    try { return AbortSignal.timeout(ms) } catch { /* fall through */ }
+  }
+  const ac = new AbortController()
+  const timer = setTimeout(() => {
+    try { ac.abort(makeTimeoutError(label)) } catch { ac.abort() }
+  }, ms)
+  // Prevent unhandled timer after abort via other signals (best-effort).
+  ac.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
+  return ac.signal
+}
+
+/**
+ * Combine abort signals. Critical: without AbortSignal.any (older runtimes),
+ * a naive fallback that picks only the job signal drops the request timeout
+ * and GitHub fetches can hang forever — progress looks "stuck".
+ */
+function combineSignals(...signals) {
+  const list = signals.filter(Boolean)
+  if (list.length === 0) return undefined
+  if (list.length === 1) return list[0]
+  if (typeof AbortSignal?.any === 'function') {
+    try { return AbortSignal.any(list) } catch { /* fall through */ }
+  }
+  const ac = new AbortController()
+  const forwardFrom = (signal) => {
+    if (ac.signal.aborted) return
+    const reason = signal?.reason !== undefined ? signal.reason : makeAbortError()
+    try { ac.abort(reason) } catch {
+      try { ac.abort() } catch { /* ignore */ }
+    }
+  }
+  for (const signal of list) {
+    if (signal.aborted) {
+      forwardFrom(signal)
+      break
+    }
+    signal.addEventListener('abort', () => forwardFrom(signal), { once: true })
+  }
+  return ac.signal
 }
 
 function beginJob(kind) {
@@ -462,10 +520,7 @@ function gh(token, outerSignal) {
     for (;;) {
       throwIfAborted(outerSignal)
       throwIfAborted(signal)
-      const signals = [AbortSignal.timeout(90_000)]
-      if (outerSignal) signals.push(outerSignal)
-      if (signal) signals.push(signal)
-      const combined = typeof AbortSignal.any === 'function' ? AbortSignal.any(signals) : (outerSignal || signal || signals[0])
+      const combined = combineSignals(timeoutSignal(REQUEST_TIMEOUT_MS, label), outerSignal, signal)
       let response
       try {
         response = await fetch(`${API}${path}`, {
@@ -480,7 +535,21 @@ function gh(token, outerSignal) {
           signal: combined,
         })
       } catch (error) {
-        if (isAbortError(error) || outerSignal?.aborted || signal?.aborted) throw makeAbortError()
+        if (outerSignal?.aborted || signal?.aborted) throw makeAbortError()
+        const timedOut = isTimeoutError(error) || isTimeoutError(error?.cause) || isTimeoutError(combined?.reason)
+        if (timedOut && attempt < retries) {
+          attempt += 1
+          await abortableSleep(Math.min(8_000, 400 * (2 ** attempt)), outerSignal)
+          continue
+        }
+        if (timedOut) throw makeTimeoutError(label)
+        if (isAbortError(error)) throw makeAbortError()
+        // undici "fetch failed" / transient network — retry
+        if (/fetch failed|network|ECONNRESET|ETIMEDOUT|ENOTFOUND|socket/i.test(String(error?.message ?? error)) && attempt < retries) {
+          attempt += 1
+          await abortableSleep(Math.min(8_000, 400 * (2 ** attempt)), outerSignal)
+          continue
+        }
         throw error
       }
       if (response.ok) {
@@ -496,14 +565,7 @@ function gh(token, outerSignal) {
         attempt += 1
         const ra = Number(response.headers.get('retry-after'))
         const waitMs = Number.isFinite(ra) && ra > 0 ? ra * 1000 : Math.min(16_000, 500 * (2 ** attempt))
-        await new Promise((resolve, reject) => {
-          const timer = setTimeout(resolve, waitMs)
-          const onAbort = () => { clearTimeout(timer); reject(makeAbortError()) }
-          if (outerSignal) {
-            if (outerSignal.aborted) return onAbort()
-            outerSignal.addEventListener('abort', onAbort, { once: true })
-          }
-        })
+        await abortableSleep(waitMs, outerSignal)
         continue
       }
       const hint = (response.status === 404 || response.status === 403)
@@ -513,6 +575,16 @@ function gh(token, outerSignal) {
     }
   }
   return call
+}
+
+function abortableSleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms)
+    const onAbort = () => { clearTimeout(timer); reject(makeAbortError()) }
+    if (!signal) return
+    if (signal.aborted) return onAbort()
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 /** Run async work over items with a fixed concurrency pool. */
@@ -688,6 +760,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
   const allCollected = await collectFiles(fs, path, config)
   const files = allCollected.filter((file) => file.size <= MAX_BLOB_BYTES)
   const skipped = allCollected.length - files.length
+  onStage(6, 'collect', { done: 0, total: files.length })
 
   onStage(8, 'base')
   let baseCommitSha
@@ -708,7 +781,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     await readTreeFlat(call, slug, baseTreeSha, '', existing)
   }
 
-  onStage(20, 'blobs')
+  onStage(20, 'blobs', { done: 0, total: files.length })
   const treeEntries = []
   const localKeys = new Set(files.map((file) => prefix + normalizeKey(file.key)))
   localKeys.add(metaPath)
@@ -736,6 +809,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
   const nextCache = { ...shaCache }
   let done = 0
   const total = files.length
+  let lastProgressAt = 0
 
   const transferResults = await mapPool(files, TRANSFER_CONCURRENCY, async (file) => {
     throwIfAborted(signal)
@@ -747,7 +821,12 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
 
     const finishProgress = () => {
       done += 1
-      if (done % 10 === 0 || done === total) onStage(20 + Math.round((done / Math.max(1, total)) * 45), 'blobs')
+      const now = Date.now()
+      // Update every file for small sets; throttle to ~4Hz for huge trees so UI stays live.
+      if (done === total || done <= 20 || done % 3 === 0 || now - lastProgressAt > 250) {
+        lastProgressAt = now
+        onStage(20 + Math.round((done / Math.max(1, total)) * 45), 'blobs', { done, total })
+      }
     }
 
     if (sha && existing.get(norm) === sha && !forceAll) {
@@ -933,7 +1012,8 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
   })
   const total = list.length
   let done = 0
-  onStage(15, 'blobs')
+  onStage(15, 'blobs', { done: 0, total })
+  let lastPullProgressAt = 0
   const pullResults = await mapPool(list, TRANSFER_CONCURRENCY, async (key) => {
     throwIfAborted(signal)
     let target
@@ -954,9 +1034,7 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
     }
     const blobPath = srcPrefix ? `${srcPrefix}${key}` : key
     const encoded = blobPath.split('/').map(encodeURIComponent).join('/')
-    const signals = [AbortSignal.timeout(90_000)]
-    if (signal) signals.push(signal)
-    const combined = typeof AbortSignal.any === 'function' ? AbortSignal.any(signals) : (signal || signals[0])
+    const combined = combineSignals(timeoutSignal(REQUEST_TIMEOUT_MS, 'pull blob'), signal)
     let raw
     try {
       raw = await fetch(`${API}/repos/${slug}/contents/${encoded}?ref=${BRANCH}`, {
@@ -964,7 +1042,9 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
         signal: combined,
       })
     } catch (error) {
-      if (isAbortError(error) || signal?.aborted) throw makeAbortError()
+      if (signal?.aborted) throw makeAbortError()
+      if (isTimeoutError(error)) throw makeTimeoutError('pull blob')
+      if (isAbortError(error)) throw makeAbortError()
       throw error
     }
     if (!raw.ok) {
@@ -978,7 +1058,11 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
     await fs.promises.mkdir(path.dirname(dest), { recursive: true })
     await fs.promises.writeFile(dest, content)
     done += 1
-    if (done % 10 === 0 || done === total) onStage(15 + Math.round((done / Math.max(1, total)) * 80), 'blobs')
+    const now = Date.now()
+    if (done === total || done <= 20 || done % 3 === 0 || now - lastPullProgressAt > 250) {
+      lastPullProgressAt = now
+      onStage(15 + Math.round((done / Math.max(1, total)) * 80), 'blobs', { done, total })
+    }
     return key
   }, signal)
   const actions = pullResults.filter(Boolean)
@@ -1204,7 +1288,7 @@ async function listRemoteMachines(config, token) {
       try {
         const raw = await fetch(`${API}/repos/${slug}/contents/${encodeURI(entry.path)}?ref=${BRANCH}`, {
           headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github.raw', 'user-agent': 'super-deepseek-harness-git' },
-          signal: AbortSignal.timeout(30_000),
+          signal: timeoutSignal(30_000),
         })
         if (raw.ok) {
           const meta = JSON.parse(Buffer.from(await raw.arrayBuffer()).toString('utf8'))
@@ -1271,13 +1355,13 @@ async function checkForUpdate(ctx, config) {
   // which previously made every check look like "0.0.0 available".
   const meta = await fetch(`${API}/repos/${UPDATE_REPO}/contents/package.json?ref=${BRANCH}`, {
     headers: { ...headers, accept: 'application/vnd.github.raw' },
-    signal: AbortSignal.timeout(30_000),
+    signal: timeoutSignal(30_000),
   })
   if (!meta.ok) throw new Error(`GitHub API ${meta.status}: cannot read the source repository`)
   const pkg = JSON.parse(Buffer.from(await meta.arrayBuffer()).toString('utf8'))
   const latest = pkg.version ?? '0.0.0'
   const ref = await fetch(`${API}/repos/${UPDATE_REPO}/git/ref/heads/${BRANCH}`, {
-    headers, signal: AbortSignal.timeout(30_000),
+    headers, signal: timeoutSignal(30_000),
   })
   const head = ref.ok ? (await ref.json()).object.sha.slice(0, 8) : undefined
   return { current, latest, upToDate: compareVersions(current, latest) >= 0, head }
@@ -1294,11 +1378,11 @@ async function applyUpdate(ctx, config, onStage) {
     ...(token ? { authorization: `Bearer ${token}` } : {}),
   }
   onStage(8, 'tree-read')
-  const ref = await fetch(`${API}/repos/${UPDATE_REPO}/git/ref/heads/${BRANCH}`, { headers, signal: AbortSignal.timeout(30_000) })
+  const ref = await fetch(`${API}/repos/${UPDATE_REPO}/git/ref/heads/${BRANCH}`, { headers, signal: timeoutSignal(30_000) })
   if (!ref.ok) throw new Error(`GitHub API ${ref.status}: cannot read the source repository`)
   const head = (await ref.json()).object.sha
-  const commit = await (await fetch(`${API}/repos/${UPDATE_REPO}/git/commits/${head}`, { headers, signal: AbortSignal.timeout(30_000) })).json()
-  const tree = await (await fetch(`${API}/repos/${UPDATE_REPO}/git/trees/${commit.tree.sha}?recursive=1`, { headers, signal: AbortSignal.timeout(30_000) })).json()
+  const commit = await (await fetch(`${API}/repos/${UPDATE_REPO}/git/commits/${head}`, { headers, signal: timeoutSignal(30_000) })).json()
+  const tree = await (await fetch(`${API}/repos/${UPDATE_REPO}/git/trees/${commit.tree.sha}?recursive=1`, { headers, signal: timeoutSignal(30_000) })).json()
   const blobs = tree.tree.filter((entry) => entry.type === 'blob' && !entry.path.split('/').some((seg) => UPDATE_EXCLUDE.has(seg)))
   const total = blobs.length
   let done = 0
@@ -1307,7 +1391,7 @@ async function applyUpdate(ctx, config, onStage) {
   for (const entry of blobs) {
     const dest = path.join(target, entry.path)
     const raw = await fetch(`${API}/repos/${UPDATE_REPO}/contents/${encodeURI(entry.path)}?ref=${BRANCH}`, {
-      headers: { ...headers, accept: 'application/vnd.github.raw' }, signal: AbortSignal.timeout(60_000),
+      headers: { ...headers, accept: 'application/vnd.github.raw' }, signal: timeoutSignal(60_000),
     })
     if (!raw.ok) continue
     const content = Buffer.from(await raw.arrayBuffer())
@@ -1355,7 +1439,7 @@ async function accountState(token, fallbackLogin) {
   try {
     const response = await fetch(`${API}/user`, {
       headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'user-agent': 'super-deepseek-harness-git' },
-      signal: AbortSignal.timeout(15_000),
+      signal: timeoutSignal(15_000),
     })
     if (response.status === 401) return { signedIn: false, invalid: true }
     if (!response.ok) return cached
@@ -1485,12 +1569,19 @@ async function routeRequest(ctx, config, request) {
       const sourceId = kind === 'pull' ? String(body.source ?? 'legacy').trim() : undefined
       if (kind === 'pull' && !sourceId) return Response.json({ ok: false, message: 'source machine not selected' }, { status: 400 })
       const ac = beginJob(kind)
-      setProgress(kind, { running: true, percent: 1, stage: 'start', error: undefined, result: undefined })
-      const onStage = (percent, stage) => {
+      setProgress(kind, { running: true, percent: 1, stage: 'start', error: undefined, result: undefined, done: 0, total: 0 })
+      const onStage = (percent, stage, extra = {}) => {
         if (ac.signal.aborted) return
-        setProgress(kind, { percent: Math.max(1, Math.min(99, percent)), stage })
+        setProgress(kind, {
+          percent: Math.max(1, Math.min(99, percent)),
+          stage,
+          ...(extra.done !== undefined ? { done: extra.done } : {}),
+          ...(extra.total !== undefined ? { total: extra.total } : {}),
+          heartbeatAt: Date.now(),
+        })
       }
-      // Fire-and-forget so cancel can interrupt via a separate request.
+      // Fire-and-forget so cancel can interrupt via a separate request on hosts
+      // that serialize long-running handlers; progress lives in the module Map.
       ;(async () => {
         const { fs } = await nodeModules()
         try {
@@ -1531,8 +1622,11 @@ async function routeRequest(ctx, config, request) {
             await recordHistory(fs, 'sync', { kind, error: '已停止' }).catch(() => {})
             return
           }
-          await recordHistory(fs, 'sync', { kind, error: String(error?.message ?? error) }).catch(() => {})
-          setProgress(kind, { running: false, percent: 100, stage: 'error', error: String(error?.message ?? error), finishedAt: Date.now(), result: undefined })
+          const message = isTimeoutError(error)
+            ? String(error?.message ?? 'GitHub 请求超时，请重试')
+            : String(error?.message ?? error)
+          await recordHistory(fs, 'sync', { kind, error: message }).catch(() => {})
+          setProgress(kind, { running: false, percent: 100, stage: 'error', error: message, finishedAt: Date.now(), result: undefined })
         } finally {
           endJob(kind, ac)
         }
