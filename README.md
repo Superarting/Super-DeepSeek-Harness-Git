@@ -82,6 +82,7 @@ ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" \
 
 | 版本 | 说明 |
 |---|---|
+| 1.3.0 | 多机共用一仓:仓库布局改为 machines/<机器ID>/ 命名空间,多机推送互不覆盖;恢复时可选来源机器;profile 绝对路径推送自动脱敏(__DSH_HOME__),新机恢复自动映射本机路径;兼容官方/社区版(DSH_HOME/DSH_PROFILE 环境变量);恢复全程进度条;兼容旧版仓库布局 |
 | 1.2.0 | 登录/仓库地址持久化到 profile 外的 settings.json 镜像(升级/重建 profile 免重填);网络抖动时登录状态不再闪退;「重新扫描」增加 loading 与结果反馈;底部增加微信号 |
 | 1.1.2 | 安装脚本跨平台自动探测:自动定位 DSH 数据目录/profile/运行时 node/pnpm(含应用内 Electron),新增 Windows install.ps1;注册双通道去重,不再重复写入 |
 | 1.1.1 | 移除自动发布实验(改为手动版本控制) |

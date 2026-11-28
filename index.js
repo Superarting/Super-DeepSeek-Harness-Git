@@ -59,7 +59,9 @@ function home() {
 }
 
 function dshDir() {
-  const dir = `${home()}/.dsh`
+  // DSH_HOME / DSH_PROFILE overrides keep this compatible with official and
+  // community DSH builds that install outside ~/.dsh or use another profile.
+  const dir = process.env.DSH_HOME || `${home()}/.dsh`
   const profile = process.env.DSH_PROFILE ?? 'desktop'
   return { dir, profileDir: `${dir}/profiles/${profile}`, profile }
 }
@@ -162,6 +164,62 @@ async function recordHistory(fs, op, summary) {
   const list = await readHistory(fs)
   list.push({ at: Date.now(), op, ...summary })
   await writeHistory(fs, list)
+}
+
+// ---------- machine identity (multi-machine repo layout) ----------
+//
+// Repo layout v3:
+//   machines/<machineId>/meta.json   { name, platform, home, lastPushAt, dsh }
+//   machines/<machineId>/<item key>  per-machine snapshot (no cross-machine clobber)
+//   (legacy v1.2.0 root layout still readable as source machine "legacy")
+//
+// All repo keys are machine-relative logical keys (profile/..., skills/...,
+// .dsh/..., sessions/...). Local absolute paths never enter the repo: text
+// files have the local HOME replaced with __DSH_HOME__ on push and back on
+// restore, so any machine can restore any other machine's snapshot.
+
+const MACHINES_PREFIX = 'machines'
+const HOME_PLACEHOLDER = '__DSH_HOME__'
+const TEXT_EXTS = new Set(['.yml', '.yaml', '.json', '.md', '.sh', '.txt', '.toml', '.env', '.xml', '.plist'])
+const TEXT_MAX_BYTES = 2 * 1024 * 1024
+
+function machineFilePath() {
+  return `${dshDir().dir}/${NS}/machine.json`
+}
+
+async function machineInfo(fs) {
+  const os = await import('node:os')
+  const p = machineFilePath()
+  try {
+    const parsed = JSON.parse(await fs.promises.readFile(p, 'utf8'))
+    if (parsed?.id && typeof parsed.id === 'string') return parsed
+  } catch { /* first run */ }
+  const created = {
+    id: crypto.randomUUID().slice(0, 8),
+    name: os.default.hostname().split('.')[0] || 'unknown-host',
+    createdAt: Date.now(),
+  }
+  await fs.promises.mkdir(`${dshDir().dir}/${NS}`, { recursive: true })
+  await fs.promises.writeFile(p, JSON.stringify(created, null, 2))
+  return created
+}
+
+function isTextPath(key, size) {
+  if (size !== undefined && size > TEXT_MAX_BYTES) return false
+  const ext = key.slice(key.lastIndexOf('.')).toLowerCase()
+  return TEXT_EXTS.has(ext)
+}
+
+/** Replace the local HOME with a placeholder (push direction). */
+function sanitizeText(text) {
+  const hm = home()
+  return hm ? text.split(hm).join(HOME_PLACEHOLDER) : text
+}
+
+/** Restore real paths for the current machine (pull direction). */
+function unsanitizeText(text) {
+  const hm = home()
+  return text.split(HOME_PLACEHOLDER).join(hm)
 }
 
 function repoSlug(repoUrl) {
@@ -404,18 +462,28 @@ async function runDiff(ctx, config) {
   const localKeys = new Set(localFiles.map((file) => normalizeKey(file.key)))
   const localSha = new Map()
   for (const file of localFiles) {
-    const content = await fs.promises.readFile(file.abs).catch(() => undefined)
-    if (content !== undefined) localSha.set(normalizeKey(file.key), gitSha1('blob', content))
+    let content = await fs.promises.readFile(file.abs).catch(() => undefined)
+    if (content === undefined) continue
+    // Compare against sanitized remote blobs (push stores HOME-masked text).
+    if (isTextPath(normalizeKey(file.key), content.length)) {
+      content = Buffer.from(sanitizeText(content.toString('utf8')), 'utf8')
+    }
+    localSha.set(normalizeKey(file.key), gitSha1('blob', content))
   }
 
-  // Remote tree snapshot (empty when the repo has no branch yet).
+  // Remote tree snapshot, scoped to THIS machine's namespace (empty repo or
+  // first push → everything is an addition).
+  const machine = await machineInfo(fs)
+  const prefix = `${MACHINES_PREFIX}/${machine.id}/`
   const remoteSha = new Map()
   try {
     const ref = await call(`/repos/${slug}/git/ref/heads/${BRANCH}`)
     const commit = await call(`/repos/${slug}/git/commits/${ref.object.sha}`)
     const tree = await call(`/repos/${slug}/git/trees/${commit.tree.sha}?recursive=1`)
     for (const entry of tree.tree) {
-      if (entry.type === 'blob') remoteSha.set(entry.path, entry.sha)
+      if (entry.type !== 'blob') continue
+      if (!entry.path.startsWith(prefix)) continue
+      remoteSha.set(entry.path.slice(prefix.length), entry.sha)
     }
   } catch { /* empty repo → everything is an addition */ }
 
@@ -452,6 +520,8 @@ async function runPush(ctx, config, token, onStage) {
   const slug = repoSlug(config.repoUrl)
   if (slug === undefined) throw new Error('invalid repository URL')
   const call = gh(token)
+  const machine = await machineInfo(fs)
+  const prefix = `${MACHINES_PREFIX}/${machine.id}/`
   onStage(3, 'collect')
   const files = (await collectFiles(fs, path, config)).filter((file) => file.size <= MAX_BLOB_BYTES)
   const skipped = (await collectFiles(fs, path, config)).length - files.length
@@ -480,14 +550,22 @@ async function runPush(ctx, config, token, onStage) {
   const treeEntries = []
   const total = files.length
   let done = 0
-  // Delete entries present remotely but absent locally (stale files).
-  const localKeys = new Set(files.map((file) => normalizeKey(file.key)))
+  // Delete stale entries **within this machine's namespace only** — other
+  // machines' snapshots are never touched by this push.
+  const localKeys = new Set(files.map((file) => prefix + normalizeKey(file.key)))
   for (const [remotePath] of existing) {
+    if (!remotePath.startsWith(prefix)) continue
     if (!localKeys.has(remotePath)) treeEntries.push({ path: remotePath, mode: '100644', type: 'blob', sha: null })
   }
   for (const file of files) {
-    const norm = normalizeKey(file.key)
-    const content = await fs.promises.readFile(file.abs)
+    const norm = prefix + sanitizeKey(file.key)
+    let content = await fs.promises.readFile(file.abs)
+    // Sanitize machine-specific absolute paths in text files (push direction).
+    if (isTextPath(norm, content.length)) {
+      const text = content.toString('utf8')
+      const sanitized = sanitizeText(text)
+      if (sanitized !== text) content = Buffer.from(sanitized, 'utf8')
+    }
     const sha = gitSha1('blob', content)
     if (existing.get(norm) !== sha) {
       await call(`/repos/${slug}/git/blobs`, { method: 'POST', body: { content: content.toString('base64'), encoding: 'base64' }, label: 'create blob' })
@@ -497,11 +575,30 @@ async function runPush(ctx, config, token, onStage) {
     if (done % 25 === 0 || done === total) onStage(20 + Math.round((done / Math.max(1, total)) * 45), 'blobs')
   }
 
+  // meta.json: machine registry entry for the restore picker.
+  const meta = {
+    id: machine.id,
+    name: machine.name,
+    platform: `${os.platform()}-${os.arch()}`,
+    home: HOME_PLACEHOLDER,
+    items: files.length,
+    lastPushAt: Date.now(),
+  }
+  {
+    const content = Buffer.from(JSON.stringify(meta, null, 2), 'utf8')
+    const sha = gitSha1('blob', content)
+    const metaPath = `${MACHINES_PREFIX}/${machine.id}/meta.json`
+    if (existing.get(metaPath) !== sha) {
+      await call(`/repos/${slug}/git/blobs`, { method: 'POST', body: { content: content.toString('base64'), encoding: 'base64' }, label: 'meta blob' })
+      treeEntries.push({ path: metaPath, mode: '100644', type: 'blob', sha })
+    }
+  }
+
   onStage(72, 'tree')
   const tree = await call(`/repos/${slug}/git/trees`, { method: 'POST', body: { base_tree: baseTreeSha, tree: treeEntries }, label: 'create tree' })
 
   onStage(86, 'commit')
-  const message = `sync from DeepSeek Harness (${new Date().toISOString()})`
+  const message = `sync[${machine.name}] from DeepSeek Harness (${new Date().toISOString()})`
   const commit = baseCommitSha !== undefined
     ? await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha, parents: [baseCommitSha] }, label: 'create commit' })
     : await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha }, label: 'create commit' })
@@ -513,7 +610,7 @@ async function runPush(ctx, config, token, onStage) {
     await call(`/repos/${slug}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${BRANCH}`, sha: commit.sha }, label: 'create ref' })
   }
   onStage(100, 'done')
-  return { ok: true, commit: commit.sha.slice(0, 8), files: files.length, skipped }
+  return { ok: true, commit: commit.sha.slice(0, 8), files: files.length, skipped, machine: machine.name }
 }
 
 async function readTreeFlat(call, slug, treeSha, prefix, out) {
@@ -537,13 +634,16 @@ function legacyAltKey(normKey) {
   return undefined
 }
 
-async function runPull(ctx, config, token, onStage) {
+async function runPull(ctx, config, token, onStage, sourceId) {
   const { fs, path } = await nodeModules()
   await writeBackup(fs, { op: 'pull', configSnapshot: { repoUrl: config.repoUrl, accountLogin: config.accountLogin } })
   const slug = repoSlug(config.repoUrl)
   if (slug === undefined) throw new Error('invalid repository URL')
   const call = gh(token)
   const { enabled } = await effectiveItems(config)
+  // Source namespace: a machine id (machines/<id>/…) or 'legacy' for the
+  // pre-v1.3 root layout (profile/… at repo root).
+  const srcPrefix = sourceId && sourceId !== 'legacy' ? `${MACHINES_PREFIX}/${sourceId}/` : ''
   onStage(8, 'tree-read')
   let ref
   try {
@@ -552,8 +652,18 @@ async function runPull(ctx, config, token, onStage) {
     throw new Error('repository is empty — nothing to restore')
   }
   const commit = await call(`/repos/${slug}/git/commits/${ref.object.sha}`)
+  const full = new Map()
+  await readTreeFlat(call, slug, commit.tree.sha, '', full)
+  // Map repo paths back to logical keys under the chosen source namespace.
   const remote = new Map()
-  await readTreeFlat(call, slug, commit.tree.sha, '', remote)
+  for (const [repoPath, sha] of full) {
+    if (repoPath.endsWith('/meta.json')) continue
+    const logical = srcPrefix ? (repoPath.startsWith(srcPrefix) ? repoPath.slice(srcPrefix.length) : null) : repoPath
+    if (logical !== null && logical !== '') remote.set(logical, sha)
+  }
+  if (remote.size === 0) {
+    throw new Error(sourceId ? `machine "${sourceId}" has no snapshot in the repository` : 'repository has no restorable files')
+  }
 
   // Build enabled entry list (with legacy alternates).
   const wanted = []
@@ -587,8 +697,11 @@ async function runPull(ctx, config, token, onStage) {
       signal: AbortSignal.timeout(60_000),
     })
     if (!raw.ok) continue
-    const buf = await raw.arrayBuffer()
-    const content = Buffer.from(buf)
+    let content = Buffer.from(await raw.arrayBuffer())
+    // Un-sanitize machine-specific absolute paths for THIS machine (pull direction).
+    if (isTextPath(key, content.length) && content.includes(HOME_PLACEHOLDER)) {
+      content = Buffer.from(unsanitizeText(content.toString('utf8')), 'utf8')
+    }
     await fs.promises.mkdir(path.dirname(dest), { recursive: true })
     await fs.promises.writeFile(dest, content)
     actions.push(key)
@@ -596,7 +709,54 @@ async function runPull(ctx, config, token, onStage) {
     if (done % 25 === 0 || done === total) onStage(15 + Math.round((done / Math.max(1, total)) * 80), 'blobs')
   }
   onStage(100, 'done')
-  return { ok: true, actions, restartRequired: actions.length > 0 }
+  return { ok: true, actions, restartRequired: actions.length > 0, source: sourceId ?? 'legacy' }
+}
+
+/** List machine snapshots available in the repository (for the restore picker). */
+async function listRemoteMachines(config, token) {
+  const slug = repoSlug(config.repoUrl)
+  if (slug === undefined) throw new Error('invalid repository URL')
+  const call = gh(token)
+  let tree
+  try {
+    const ref = await call(`/repos/${slug}/git/ref/heads/${BRANCH}`)
+    const commit = await call(`/repos/${slug}/git/commits/${ref.object.sha}`)
+    tree = await call(`/repos/${slug}/git/trees/${commit.tree.sha}?recursive=1`)
+  } catch {
+    return []
+  }
+  const machines = new Map()
+  for (const entry of tree.tree) {
+    if (entry.type !== 'blob') continue
+    const match = new RegExp(`^${MACHINES_PREFIX}/([^/]+)/(.*)$`).exec(entry.path)
+    if (match === null) {
+      // Legacy root layout (pre-v1.3): offer as one source.
+      if (!machines.has('legacy') && !entry.path.startsWith(`${MACHINES_PREFIX}/`)) {
+        machines.set('legacy', { id: 'legacy', name: '旧版布局(v1.2.0 仓库)', platform: '', lastPushAt: 0, items: 0 })
+      }
+      continue
+    }
+    const [, id, rest] = match
+    if (!machines.has(id)) machines.set(id, { id, name: id, platform: '', lastPushAt: 0, items: 0 })
+    const m = machines.get(id)
+    if (rest === 'meta.json') {
+      try {
+        const raw = await fetch(`${API}/repos/${slug}/contents/${encodeURI(entry.path)}?ref=${BRANCH}`, {
+          headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github.raw', 'user-agent': 'super-deepseek-harness-git' },
+          signal: AbortSignal.timeout(30_000),
+        })
+        if (raw.ok) {
+          const meta = JSON.parse(Buffer.from(await raw.arrayBuffer()).toString('utf8'))
+          m.name = meta.name ?? m.name
+          m.platform = meta.platform ?? ''
+          m.lastPushAt = meta.lastPushAt ?? 0
+        }
+      } catch { /* meta optional */ }
+    } else {
+      m.items += 1
+    }
+  }
+  return [...machines.values()].sort((a, b) => (b.lastPushAt ?? 0) - (a.lastPushAt ?? 0))
 }
 
 // ---------- account state ----------
@@ -699,18 +859,31 @@ async function routeRequest(ctx, config, request) {
       const { fs } = await nodeModules()
       return Response.json({ ok: true, backups: await readBackupList(fs) })
     }
+    if (op === 'machines') {
+      const token = await readToken(ctx)
+      if (token === undefined) return Response.json({ ok: false, message: 'not signed in' }, { status: 401 })
+      if (!config.repoUrl) return Response.json({ ok: false, message: 'repository not configured' }, { status: 400 })
+      const { fs } = await nodeModules()
+      const self = await machineInfo(fs)
+      const machines = await listRemoteMachines(config, token)
+      return Response.json({ ok: true, machines, self: { id: self.id, name: self.name } })
+    }
     if (op === 'push' || op === 'pull') {
       const kind = op
       if (progress.get(kind)?.running === true) return Response.json({ ok: false, message: 'another sync is running' }, { status: 409 })
       const token = await readToken(ctx)
       if (token === undefined) return Response.json({ ok: false, message: 'not signed in' }, { status: 401 })
       if (!config.repoUrl) return Response.json({ ok: false, message: 'repository not configured' }, { status: 400 })
+      const sourceId = kind === 'pull' ? String(body.source ?? 'legacy').trim() : undefined
+      if (kind === 'pull' && !sourceId) return Response.json({ ok: false, message: 'source machine not selected' }, { status: 400 })
       setProgress(kind, { running: true, percent: 1, stage: 'start', error: undefined, result: undefined })
       const onStage = (percent, stage) => setProgress(kind, { percent: Math.max(1, Math.min(99, percent)), stage })
       const { fs } = await nodeModules()
       try {
-        const result = kind === 'push' ? await runPush(ctx, config, token, onStage) : await runPull(ctx, config, token, onStage)
-        const summary = { kind, files: result.files ?? 0, skipped: result.skipped ?? 0, commit: result.commit }
+        const result = kind === 'push'
+          ? await runPush(ctx, config, token, onStage)
+          : await runPull(ctx, config, token, onStage, sourceId)
+        const summary = { kind, files: result.files ?? (result.actions?.length ?? 0), skipped: result.skipped ?? 0, commit: result.commit, source: result.source ?? sourceId }
         await recordHistory(fs, 'sync', summary)
         setProgress(kind, {
           running: false, percent: 100, stage: 'done', error: undefined,
@@ -744,9 +917,11 @@ async function routeRequest(ctx, config, request) {
     const account = await accountState(token, config.accountLogin)
     const remote = account.signedIn ? await remoteHead(config, token) : undefined
     const { fs } = await nodeModules()
+    const selfMachine = await machineInfo(fs)
     return Response.json({
       ok: true, account, repoUrl: config.repoUrl, push, pull, remote, profile: dshDir().profile,
       history: await readHistory(fs), backups: await readBackupList(fs),
+      machine: { id: selfMachine.id, name: selfMachine.name },
     })
   }
   return Response.json({ ok: false, message: 'unknown op' }, { status: 400 })

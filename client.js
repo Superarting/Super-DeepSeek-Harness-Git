@@ -29,6 +29,11 @@ window.__ModuleLoader__.load({
         syncNow: 'Sync now',
         syncNowAll: 'Sync all',
         restore: 'Restore from repo',
+        restorePick: 'Restore…',
+        chooseMachine: 'Choose source machine',
+        thisMachine: 'This machine',
+        noMachines: 'No machine snapshots found. Push from a machine first.',
+        restoringFrom: 'Restoring from "{m}"… {p}%',
         syncing: 'Pushing… {p}%',
         restoring: 'Restoring… {p}%',
         pushDone: 'Pushed to GitHub ✓',
@@ -78,6 +83,11 @@ window.__ModuleLoader__.load({
         syncNow: '立即同步',
         syncNowAll: '同步全部',
         restore: '从仓库恢复',
+        restorePick: '恢复…',
+        chooseMachine: '选择恢复来源(机器)',
+        thisMachine: '本机',
+        noMachines: '仓库中还没有任何机器快照，请先在机器上推送。',
+        restoringFrom: '正在从「{m}」恢复… {p}%',
         syncing: '推送中… {p}%',
         restoring: '恢复中… {p}%',
         pushDone: '已推送到 GitHub ✓',
@@ -228,6 +238,10 @@ window.__ModuleLoader__.load({
       const [diff, setDiff] = React.useState(null)
       const [confirmOpen, setConfirmOpen] = React.useState(false)
       const [confirmOp, setConfirmOp] = React.useState(null)
+      const [restoreOpen, setRestoreOpen] = React.useState(false)
+      const [machines, setMachines] = React.useState([])
+      const [machinesLoading, setMachinesLoading] = React.useState(false)
+      const [lastRestoreSource, setLastRestoreSource] = React.useState(undefined)
 
       const refresh = React.useCallback((withItems = true) => {
         api('state').then((value) => { setState(value); setRepo(value.repoUrl ?? '') }).catch(() => {})
@@ -298,6 +312,32 @@ window.__ModuleLoader__.load({
         }
         setScanning(false)
       }
+      const openRestore = async () => {
+        if (!repo.trim()) { setMsg({ kind: 'err', text: t('needRepo') }); return }
+        if (!signedIn) { setMsg({ kind: 'err', text: t('needSignIn') }); return }
+        setMsg(undefined); setMachinesLoading(true); setRestoreOpen(true)
+        try {
+          const value = await api('machines')
+          setMachines(value.machines ?? [])
+        } catch (error) {
+          setRestoreOpen(false)
+          setMsg({ kind: 'err', text: String(error.message ?? error) })
+        }
+        setMachinesLoading(false)
+      }
+      const restoreFrom = async (sourceId, sourceName) => {
+        setRestoreOpen(false)
+        const deletionsNote = t('confirmOverwrite')
+        if (!window.confirm(deletionsNote.replace('{n}', '所有已启用'))) return
+        setBusy('pull'); setMsg(undefined)
+        try {
+          await post('pull', { source: sourceId })
+          setLastRestoreSource(sourceName ?? sourceId)
+        } catch (error) {
+          setMsg({ kind: 'err', text: String(error.message ?? error) })
+        }
+        setBusy('')
+      }
       const previewSync = async (op) => {
         if (!repo.trim()) { setMsg({ kind: 'err', text: t('needRepo') }); return }
         if (!signedIn) { setMsg({ kind: 'err', text: t('needSignIn') }); return }
@@ -361,9 +401,14 @@ window.__ModuleLoader__.load({
         h('div', { style: S.block },
           h('div', { style: S.btnRow },
             h('button', { style: S.btn(true, syncing || !signedIn), onClick: () => startSync('push') }, t('syncNow')),
-            h('button', { style: S.btn(false, syncing || !signedIn), onClick: () => startSync('pull') }, t('restore'))),
+            h('button', { style: S.btn(false, syncing || !signedIn || busy === 'pull'), disabled: syncing || busy === 'pull', onClick: openRestore }, t('restorePick'))),
           active !== undefined && h('div', { style: S.progress }, h('i', { style: S.progressFill(active.percent) })),
-          active !== undefined && h('div', { style: S.remote }, (push.running ? t('syncing', { p: push.percent }) : t('restoring', { p: pull.percent }))),
+          active !== undefined && h('div', { style: S.remote }, (push.running
+            ? t('syncing', { p: push.percent })
+            : (lastRestoreSource
+                ? t('restoringFrom', { m: lastRestoreSource, p: pull.percent })
+                : t('restoring', { p: pull.percent })))),
+          busy === 'pull' && !active && h('div', { style: S.remote }, t('restoring', { p: 1 })),
           account?.invalid === true && h('div', { style: S.msgErr }, t('tokenExpired')),
           msg !== undefined && h('div', { style: msg.kind === 'ok' ? S.msgOk : S.msgErr }, msg.text)),
 
@@ -399,8 +444,22 @@ window.__ModuleLoader__.load({
                   rec.commit !== undefined && h('span', { style: S.remote }, rec.commit))))
             : h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 4 } }, t('noHistory'))),
 
-        h('div', { style: S.foot }, t('localRepo')))
+        h('div', { style: S.foot }, t('localRepo')),
+        restoreOpen && h('div', { style: S.block },
+          h('div', { style: { ...S.blockTitle, justifyContent: 'space-between' } }, t('chooseMachine'),
+            h('button', { style: S.btn(false, false), onClick: () => setRestoreOpen(false) }, t('cancel'))),
+          machinesLoading
+            ? h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 6 } }, t('scanning'))
+            : (machines.length === 0
+                ? h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 6 } }, t('noMachines'))
+                : h('div', { style: { ...S.items, marginTop: 6 } },
+                    machines.map((m) => h('label', { key: m.id, style: { ...S.item, cursor: 'pointer' }, onClick: () => restoreFrom(m.id, m.name) },
+                      h('span', { style: { ...S.itemLabel, fontWeight: 600 } }, m.id === (state?.machine?.id ?? '') ? `${m.name} (${t('thisMachine')})` : m.name),
+                      m.platform && h('span', { style: S.itemSize }, m.platform),
+                      m.lastPushAt ? h('span', { style: S.itemSize }, new Date(m.lastPushAt).toLocaleString()) : null,
+                      m.items ? h('span', { style: S.itemSize }, `${m.items} files`) : null))))))
     }
+
 
     // ---------- module ----------
     return {
