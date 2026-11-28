@@ -756,7 +756,194 @@ async function runPull(ctx, config, token, onStage, sourceId) {
     if (done % 25 === 0 || done === total) onStage(15 + Math.round((done / Math.max(1, total)) * 80), 'blobs')
   }
   onStage(100, 'done')
-  return { ok: true, actions, restartRequired: actions.length > 0, source: sourceId ?? 'legacy' }
+  const profileRestored = actions.some((key) => key === 'profile/package.json' || key.startsWith('profile/'))
+  let depsPlan
+  if (profileRestored) {
+    try { depsPlan = await analyzeProfileDeps(fs) } catch { /* optional */ }
+  }
+  return {
+    ok: true,
+    actions,
+    restartRequired: actions.length > 0,
+    source: sourceId ?? 'legacy',
+    profileRestored,
+    needsDepsInstall: Boolean(depsPlan?.packages?.some((p) => p.selectable)),
+    depsPlan,
+  }
+}
+
+// ---------- profile dependency install (after restore) ----------
+
+async function resolveDshPnpm(fs, pathMod) {
+  const { dir: dshHome } = dshDir()
+  const hm = home()
+  const candidates = []
+  const appRoots = [
+    '/Applications/DSH NEXT.app/Contents/Resources',
+    `${hm}/Applications/DSH NEXT.app/Contents/Resources`,
+    '/Applications/DeepSeek Harness.app/Contents/Resources',
+    `${hm}/Applications/DeepSeek Harness.app/Contents/Resources`,
+    '/Applications/SuperAPP/DeepSeek Harness.app/Contents/Resources',
+  ]
+  for (const root of appRoots) {
+    for (const arch of ['x64', 'arm64', '']) {
+      const base = arch
+        ? pathMod.join(root, 'runtime', arch, 'primary-runtime/dependencies')
+        : pathMod.join(root, 'runtime/primary-runtime/dependencies')
+      candidates.push({
+        node: pathMod.join(base, 'node/bin/node'),
+        pnpm: pathMod.join(base, 'pnpm/bin/pnpm.cjs'),
+      })
+    }
+  }
+  candidates.push({
+    node: pathMod.join(dshHome, 'dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node'),
+    pnpm: pathMod.join(dshHome, 'dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.cjs'),
+  })
+  for (const c of candidates) {
+    if (await fs.promises.access(c.node).then(() => true, () => false)
+      && await fs.promises.access(c.pnpm).then(() => true, () => false)) {
+      return c
+    }
+  }
+  return undefined
+}
+
+async function runPnpmInDir(cwd, args = ['install']) {
+  const { fs, path } = await nodeModules()
+  const runtime = await resolveDshPnpm(fs, path)
+  if (!runtime) throw new Error('找不到 DSH 运行时 node/pnpm（请确认已安装官网版或 DSH NEXT）')
+  const { spawn } = await import('node:child_process')
+  await new Promise((resolve, reject) => {
+    const child = spawn(runtime.node, [runtime.pnpm, ...args], {
+      cwd,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      stdio: 'ignore',
+    })
+    child.on('error', reject)
+    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`pnpm ${args.join(' ')} exited ${code}`))))
+  })
+  return runtime
+}
+
+/** Inspect profile package.json: registry / link / builtin bundles. */
+async function analyzeProfileDeps(fs) {
+  const { profileDir, profile } = dshDir()
+  const pkgPath = `${profileDir}/package.json`
+  const raw = await fs.promises.readFile(pkgPath, 'utf8')
+  const pkg = JSON.parse(raw)
+  const deps = pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {}
+  const bundles = Array.isArray(pkg.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : []
+  const packages = []
+  for (const [name, spec] of Object.entries(deps)) {
+    const specStr = String(spec ?? '')
+    if (specStr.startsWith('link:') || specStr.startsWith('file:')) {
+      const target = specStr.replace(/^(link|file):/, '')
+      const exists = await fs.promises.access(target).then(() => true, () => false)
+      packages.push({
+        name,
+        spec: specStr,
+        kind: 'link',
+        broken: !exists,
+        selectable: exists,
+        defaultSelected: exists,
+        hint: exists ? `本地链接 → ${target}` : `失效路径（本机不存在）→ ${target}`,
+        target,
+      })
+    } else {
+      packages.push({
+        name,
+        spec: specStr,
+        kind: 'registry',
+        broken: false,
+        selectable: true,
+        defaultSelected: true,
+        hint: `npm/registry · ${specStr || 'latest'}`,
+      })
+    }
+  }
+  for (const name of bundles) {
+    if (packages.some((p) => p.name === name)) continue
+    packages.push({
+      name,
+      spec: '',
+      kind: 'builtin',
+      broken: false,
+      selectable: false,
+      defaultSelected: true,
+      hint: '由 DSH 应用内置提供，无需单独安装',
+    })
+  }
+  return {
+    profileDir,
+    profile,
+    packages,
+    brokenCount: packages.filter((p) => p.broken).length,
+    selectableCount: packages.filter((p) => p.selectable).length,
+  }
+}
+
+/**
+ * Rewrite profile package.json to keep only selected installable deps,
+ * drop broken/unselected link entries from deps+bundles, then pnpm install.
+ */
+async function installSelectedProfileDeps(selectedNames, onStage) {
+  const { fs, path } = await nodeModules()
+  const { profileDir } = dshDir()
+  const pkgPath = `${profileDir}/package.json`
+  onStage(5, 'plan')
+  const plan = await analyzeProfileDeps(fs)
+  const selected = new Set((selectedNames ?? []).map(String))
+  const pkg = JSON.parse(await fs.promises.readFile(pkgPath, 'utf8'))
+  const prevDeps = pkg.dependencies && typeof pkg.dependencies === 'object' ? { ...pkg.dependencies } : {}
+  const nextDeps = {}
+  const skipped = []
+  const installed = []
+  const removed = []
+
+  for (const [name, spec] of Object.entries(prevDeps)) {
+    const specStr = String(spec ?? '')
+    const isLink = specStr.startsWith('link:') || specStr.startsWith('file:')
+    if (!selected.has(name)) {
+      removed.push({ name, spec: specStr, reason: 'unselected' })
+      continue
+    }
+    if (isLink) {
+      const target = specStr.replace(/^(link|file):/, '')
+      const exists = await fs.promises.access(target).then(() => true, () => false)
+      if (!exists) {
+        skipped.push({ name, spec: specStr, reason: 'broken-link' })
+        removed.push({ name, spec: specStr, reason: 'broken-link' })
+        continue
+      }
+    }
+    nextDeps[name] = spec
+    installed.push({ name, spec: specStr, kind: isLink ? 'link' : 'registry' })
+  }
+
+  pkg.dependencies = nextDeps
+  if (pkg.dsh?.profile && Array.isArray(pkg.dsh.profile.bundles)) {
+    pkg.dsh.profile.bundles = pkg.dsh.profile.bundles.filter((name) => {
+      // Keep app builtins (not listed in previous deps); drop removed marketplace/link deps.
+      if (!(name in prevDeps)) return true
+      return name in nextDeps
+    })
+  }
+
+  onStage(20, 'rewrite')
+  await fs.promises.writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`)
+
+  onStage(35, 'pnpm')
+  await runPnpmInDir(profileDir, ['install'])
+  onStage(100, 'done')
+  return {
+    ok: true,
+    profileDir,
+    installed,
+    removed,
+    skipped,
+    restartRequired: true,
+  }
 }
 
 /** List machine snapshots available in the repository (for the restore picker). */
@@ -926,49 +1113,7 @@ async function applyUpdate(ctx, config, onStage) {
 
 /** Best-effort pnpm install inside the plugin dir using DSH's bundled runtime. */
 async function reinstallPluginDeps(fs, path, target) {
-  const { spawn } = await import('node:child_process')
-  const { dir: dshHome } = dshDir()
-  const candidates = []
-  const appRoots = [
-    '/Applications/DSH NEXT.app/Contents/Resources',
-    '/Applications/DeepSeek Harness.app/Contents/Resources',
-    '/Applications/SuperAPP/DeepSeek Harness.app/Contents/Resources',
-  ]
-  for (const root of appRoots) {
-    for (const arch of ['x64', 'arm64', '']) {
-      const base = arch
-        ? path.join(root, 'runtime', arch, 'primary-runtime/dependencies')
-        : path.join(root, 'runtime/primary-runtime/dependencies')
-      candidates.push({
-        node: path.join(base, 'node/bin/node'),
-        pnpm: path.join(base, 'pnpm/bin/pnpm.cjs'),
-      })
-    }
-  }
-  candidates.push({
-    node: path.join(dshHome, 'dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node'),
-    pnpm: path.join(dshHome, 'dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.cjs'),
-  })
-  let nodeBin
-  let pnpmScript
-  for (const c of candidates) {
-    if (await fs.promises.access(c.node).then(() => true, () => false)
-      && await fs.promises.access(c.pnpm).then(() => true, () => false)) {
-      nodeBin = c.node
-      pnpmScript = c.pnpm
-      break
-    }
-  }
-  if (!nodeBin) return
-  await new Promise((resolve, reject) => {
-    const child = spawn(nodeBin, [pnpmScript, 'install'], {
-      cwd: target,
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-      stdio: 'ignore',
-    })
-    child.on('error', reject)
-    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`pnpm install exited ${code}`))))
-  })
+  await runPnpmInDir(target, ['install'])
 }
 
 // ---------- account state ----------
@@ -1030,7 +1175,7 @@ async function saveConfig(ctx, patch) {
 
 /** Ops that only read state: accept both GET and POST so older/newer clients
  * do not hit "unknown op" when the HTTP method disagrees. */
-const READ_OPS = new Set(['list', 'state', 'diff', 'history', 'backup-list', 'update-check', 'machines'])
+const READ_OPS = new Set(['list', 'state', 'diff', 'history', 'backup-list', 'update-check', 'machines', 'deps-plan'])
 
 async function routeRequest(ctx, config, request) {
   const url = new URL(request.url)
@@ -1085,6 +1230,20 @@ async function routeRequest(ctx, config, request) {
       }
       return Response.json({ ok: true, started: true })
     }
+    if (op === 'deps-install') {
+      if (progress.get('deps')?.running === true) return Response.json({ ok: false, message: 'deps install already running' }, { status: 409 })
+      const selected = Array.isArray(body.packages) ? body.packages.map(String) : []
+      if (selected.length === 0) return Response.json({ ok: false, message: '未选择任何可安装插件' }, { status: 400 })
+      setProgress('deps', { running: true, percent: 1, stage: 'start', error: undefined, result: undefined })
+      const onStage = (percent, stage) => setProgress('deps', { percent: Math.max(1, Math.min(99, percent)), stage })
+      try {
+        const result = await installSelectedProfileDeps(selected, onStage)
+        setProgress('deps', { running: false, percent: 100, stage: 'done', result: { ...result, doneAt: Date.now() } })
+      } catch (error) {
+        setProgress('deps', { running: false, percent: 100, stage: 'error', error: String(error?.message ?? error), finishedAt: Date.now(), result: undefined })
+      }
+      return Response.json({ ok: true, started: true })
+    }
     if (op === 'push' || op === 'pull') {
       const kind = op
       if (progress.get(kind)?.running === true) return Response.json({ ok: false, message: 'another sync is running' }, { status: 409 })
@@ -1133,8 +1292,9 @@ async function routeRequest(ctx, config, request) {
       const push = progress.get('push') ?? { running: false, percent: 0 }
       const pull = progress.get('pull') ?? { running: false, percent: 0 }
       const update = progress.get('update') ?? { running: false, percent: 0 }
+      const deps = progress.get('deps') ?? { running: false, percent: 0 }
       if (url.searchParams.get('light') === '1') {
-        return Response.json({ ok: true, account: { signedIn: Boolean(config.accountLogin) }, repoUrl: config.repoUrl, push, pull, update })
+        return Response.json({ ok: true, account: { signedIn: Boolean(config.accountLogin) }, repoUrl: config.repoUrl, push, pull, update, deps })
       }
       const token = await readToken(ctx)
       const account = await accountState(token, config.accountLogin)
@@ -1153,7 +1313,7 @@ async function routeRequest(ctx, config, request) {
         } catch { /* optional */ }
       }
       return Response.json({
-        ok: true, account, repoUrl: config.repoUrl, push, pull, remote, profile: dshDir().profile,
+        ok: true, account, repoUrl: config.repoUrl, push, pull, update, deps, remote, profile: dshDir().profile,
         history: await readHistory(fs), backups: await readBackupList(fs),
         repoHistory: (await readMirror(fs)).repoHistory ?? [],
         machine: { id: selfMachine.id, name: selfMachine.name },
@@ -1196,6 +1356,15 @@ async function routeRequest(ctx, config, request) {
         recommended: recommended ? { id: recommended.id, name: recommended.name } : null,
         single: machines.length === 1,
       })
+    }
+    if (op === 'deps-plan') {
+      const { fs } = await nodeModules()
+      try {
+        const plan = await analyzeProfileDeps(fs)
+        return Response.json({ ok: true, ...plan })
+      } catch (error) {
+        return Response.json({ ok: false, message: String(error?.message ?? error) }, { status: 400 })
+      }
     }
   }
 

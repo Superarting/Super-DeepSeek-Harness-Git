@@ -15,12 +15,14 @@ window.__ModuleLoader__.load({
     const STAGE_ZH = {
       start: '准备中', collect: '收集文件', blobs: '上传/下载文件', 'tree-read': '读取远端树',
       tree: '构建目录树', commit: '创建提交', ref: '更新分支', download: '下载文件',
-      deps: '安装依赖', done: '完成', error: '出错',
+      deps: '安装依赖', plan: '分析依赖', rewrite: '写入清单', pnpm: 'pnpm install',
+      done: '完成', error: '出错',
     }
     const STAGE_EN = {
       start: 'Preparing', collect: 'Collecting', blobs: 'Transferring', 'tree-read': 'Reading remote',
       tree: 'Building tree', commit: 'Committing', ref: 'Updating ref', download: 'Downloading',
-      deps: 'Installing deps', done: 'Done', error: 'Error',
+      deps: 'Installing deps', plan: 'Planning', rewrite: 'Rewriting manifest', pnpm: 'pnpm install',
+      done: 'Done', error: 'Error',
     }
 
     const DICTS = {
@@ -103,6 +105,22 @@ window.__ModuleLoader__.load({
         pullLatest: 'Update from latest',
         machineEmptyHint: 'Push on at least one machine before updating local.',
         closeMsg: '×',
+        depsTitle: 'Install plugins',
+        depsIntro: 'Config restore only brings the plugin list. Choose which packages to install into this profile (official / DSH NEXT compatible).',
+        depsInstall: 'Install selected',
+        depsSkip: 'Skip for now',
+        depsOpen: 'Install plugin deps…',
+        depsBroken: 'broken link',
+        depsBuiltin: 'built-in',
+        depsLink: 'local link',
+        depsRegistry: 'registry',
+        depsInstalling: 'Installing plugins… {p}% · {s}',
+        depsDone: 'Plugins installed — restart the app to load them',
+        depsFail: 'Plugin install failed',
+        depsNone: 'No selectable packages in profile/package.json',
+        depsSelectAll: 'Select all installable',
+        depsSelectNone: 'Clear',
+        depsRemovedHint: 'Unselected / broken link: deps are removed from this machine’s package.json',
       },
       zh: {
         nav: 'GitHub 同步',
@@ -183,6 +201,22 @@ window.__ModuleLoader__.load({
         pullLatest: '从最新机器更新',
         machineEmptyHint: '请先在至少一台机器上推送，再更新本地。',
         closeMsg: '×',
+        depsTitle: '安装插件依赖',
+        depsIntro: '「同步更新本地」只恢复插件清单。请勾选要在本机安装的包（兼容官网版与 DSH NEXT）。失效的 link: 路径默认不装，并从本机 package.json 移除。',
+        depsInstall: '安装所选',
+        depsSkip: '稍后安装',
+        depsOpen: '安装插件依赖…',
+        depsBroken: '路径失效',
+        depsBuiltin: '应用内置',
+        depsLink: '本地链接',
+        depsRegistry: '仓库包',
+        depsInstalling: '正在安装插件… {p}% · {s}',
+        depsDone: '插件依赖已安装 —— 请重启应用加载',
+        depsFail: '插件安装失败',
+        depsNone: 'profile/package.json 中没有可安装的包',
+        depsSelectAll: '全选可安装',
+        depsSelectNone: '清空',
+        depsRemovedHint: '未勾选或失效的 link: 依赖会从本机 package.json / bundles 中移除',
       },
     }
 
@@ -333,6 +367,9 @@ window.__ModuleLoader__.load({
       const [repoHistoryOpen, setRepoHistoryOpen] = React.useState(false)
       const [showDiscovered, setShowDiscovered] = React.useState(false)
       const [lastDiffSummary, setLastDiffSummary] = React.useState(null)
+      const [depsOpen, setDepsOpen] = React.useState(false)
+      const [depsPlan, setDepsPlan] = React.useState(null)
+      const [depsSelected, setDepsSelected] = React.useState({})
       const msgTimer = React.useRef(null)
 
       const flash = React.useCallback((next) => {
@@ -343,6 +380,22 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      const openDepsPlan = React.useCallback(async (planFromPull) => {
+        try {
+          const plan = planFromPull?.packages ? planFromPull : await post('deps-plan', {})
+          setDepsPlan(plan)
+          const sel = {}
+          for (const p of plan.packages ?? []) {
+            if (p.selectable) sel[p.name] = p.defaultSelected !== false && !p.broken
+            else sel[p.name] = false
+          }
+          setDepsSelected(sel)
+          setDepsOpen(true)
+        } catch (error) {
+          flash({ kind: 'err', text: String(error.message ?? error) })
+        }
+      }, [flash])
+
       const refresh = React.useCallback((withItems = true) => {
         api('state').then((value) => { setState(value); setRepo(value.repoUrl ?? '') }).catch(() => {})
         if (withItems) api('list').then((value) => setItems(value.items ?? [])).catch(() => {})
@@ -352,11 +405,13 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         const timer = window.setInterval(() => {
           api('state', { light: '1' }).then((value) => {
+            let openDepsAfter = null
             setState((prev) => {
               if (prev === undefined) return value
               const wasPush = prev.push?.running === true
               const wasPull = prev.pull?.running === true
               const wasUpdate = prev.update?.running === true
+              const wasDeps = prev.deps?.running === true
               if (wasPush && value.push.running === false && value.push.stage !== 'error') {
                 const r = value.push.result
                 if (lastDiffSummary) {
@@ -369,8 +424,21 @@ window.__ModuleLoader__.load({
               if (wasPull && value.pull.running === false && value.pull.stage !== 'error') {
                 flash({ kind: 'ok', text: `${t('pullDone')} · ${t('pullDoneRestart')}` })
                 refresh(true)
+                if (value.pull?.result?.needsDepsInstall || value.pull?.result?.profileRestored) {
+                  openDepsAfter = value.pull?.result?.depsPlan ?? true
+                }
               }
               if (wasPull && value.pull.stage === 'error') flash({ kind: 'err', text: `${t('failed')}: ${value.pull.error ?? ''}` })
+              if (wasDeps && value.deps?.running === false) {
+                if (value.deps.stage === 'done') {
+                  flash({ kind: 'ok', text: t('depsDone') })
+                  setDepsOpen(false)
+                  setBusy('')
+                } else if (value.deps.stage === 'error') {
+                  flash({ kind: 'err', text: `${t('depsFail')}: ${value.deps.error ?? ''}` })
+                  setBusy('')
+                }
+              }
               if (wasUpdate && value.update.running === false) {
                 if (value.update.stage === 'done' && value.update.result?.version) {
                   flash({ kind: 'ok', text: t('updateDone', { v: value.update.result.version }) })
@@ -381,19 +449,46 @@ window.__ModuleLoader__.load({
                 }
                 runUpdateCheck()
               }
-              return { ...prev, push: value.push, pull: value.pull, update: value.update }
+              return { ...prev, push: value.push, pull: value.pull, update: value.update, deps: value.deps }
             })
+            if (openDepsAfter) openDepsPlan(openDepsAfter === true ? undefined : openDepsAfter)
           }).catch(() => {})
         }, 900)
         return () => window.clearInterval(timer)
-      }, [refresh, flash, lastDiffSummary])
+      }, [refresh, flash, lastDiffSummary, openDepsPlan])
 
       const account = state?.account
       const signedIn = account?.signedIn === true
       const push = state?.push ?? { running: false, percent: 0 }
       const pull = state?.pull ?? { running: false, percent: 0 }
-      const syncing = push.running === true || pull.running === true
-      const active = push.running ? push : (pull.running ? pull : undefined)
+      const depsProg = state?.deps ?? { running: false, percent: 0 }
+      const syncing = push.running === true || pull.running === true || depsProg.running === true
+      const active = push.running ? push : (pull.running ? pull : (depsProg.running ? depsProg : undefined))
+
+      const toggleDep = (name, selectable) => {
+        if (!selectable) return
+        setDepsSelected((prev) => ({ ...prev, [name]: !prev[name] }))
+      }
+      const selectDeps = (mode) => {
+        if (!depsPlan?.packages) return
+        const next = { ...depsSelected }
+        for (const p of depsPlan.packages) {
+          if (!p.selectable) continue
+          next[p.name] = mode === 'all'
+        }
+        setDepsSelected(next)
+      }
+      const confirmDepsInstall = async () => {
+        const names = Object.entries(depsSelected).filter(([, on]) => on).map(([name]) => name)
+        if (names.length === 0) { flash({ kind: 'err', text: t('depsNone') }); return }
+        setBusy('deps'); flash(undefined)
+        try {
+          await post('deps-install', { packages: names })
+        } catch (error) {
+          flash({ kind: 'err', text: String(error.message ?? error) })
+          setBusy('')
+        }
+      }
       const coreItems = items.filter((i) => i.discovered !== true)
       const discoveredItems = items.filter((i) => i.discovered === true)
       const peerHint = state?.peerActivity?.newerPeers > 0
@@ -608,13 +703,65 @@ window.__ModuleLoader__.load({
           active !== undefined && h('div', { style: S.progress }, h('i', { style: S.progressFill(active.percent) })),
           active !== undefined && h('div', { style: S.remote }, (push.running
             ? t('syncing', { p: push.percent, s: stageLabel(push.stage) })
-            : (lastRestoreSource
-                ? `${t('restoringFrom', { m: lastRestoreSource, p: pull.percent })} · ${stageLabel(pull.stage)}`
-                : t('restoring', { p: pull.percent, s: stageLabel(pull.stage) })))),
+            : depsProg.running
+              ? t('depsInstalling', { p: depsProg.percent, s: stageLabel(depsProg.stage) })
+              : (lastRestoreSource
+                  ? `${t('restoringFrom', { m: lastRestoreSource, p: pull.percent })} · ${stageLabel(pull.stage)}`
+                  : t('restoring', { p: pull.percent, s: stageLabel(pull.stage) })))),
           busy === 'pull' && !active && h('div', { style: S.remote }, t('restoring', { p: 1, s: stageLabel('start') })),
           busy === 'diff' && h('div', { style: S.remote }, t('scanning')),
           account?.invalid === true && h('div', { style: S.msgErr }, t('tokenExpired')),
           h(MsgBanner, { msg, onClose: () => setMsg(undefined) }),
+          h('div', { style: { ...S.btnRow, marginTop: 8 } },
+            h('button', {
+              style: S.btn(false, syncing || busy === 'deps'),
+              disabled: syncing || busy === 'deps',
+              onClick: () => openDepsPlan(),
+            }, t('depsOpen'))),
+
+          depsOpen && depsPlan && h('div', { style: S.panel },
+            h('div', { style: { ...S.blockTitle, marginBottom: 6, justifyContent: 'space-between' } }, t('depsTitle'),
+              h('button', { style: S.btn(false, false), onClick: () => setDepsOpen(false) }, t('cancel'))),
+            h('div', { style: { ...S.remote, marginBottom: 8 } }, t('depsIntro')),
+            h('div', { style: { ...S.remote, marginBottom: 8 } }, t('depsRemovedHint')),
+            h('div', { style: { ...S.btnRow, marginBottom: 8 } },
+              h('button', { style: S.linkBtn, type: 'button', onClick: () => selectDeps('all') }, t('depsSelectAll')),
+              h('button', { style: S.linkBtn, type: 'button', onClick: () => selectDeps('none') }, t('depsSelectNone'))),
+            (depsPlan.packages?.length ?? 0) === 0
+              ? h('div', { style: S.remote }, t('depsNone'))
+              : h('div', { style: S.items },
+                  depsPlan.packages.map((p, idx, arr) => h('label', {
+                    key: p.name,
+                    style: {
+                      ...S.item,
+                      ...(idx === arr.length - 1 ? S.itemLast : {}),
+                      opacity: p.selectable ? 1 : 0.7,
+                      cursor: p.selectable ? 'pointer' : 'default',
+                    },
+                    title: p.hint,
+                  },
+                    h('input', {
+                      style: S.checkbox,
+                      type: 'checkbox',
+                      disabled: !p.selectable || depsProg.running,
+                      checked: p.selectable ? depsSelected[p.name] === true : true,
+                      onChange: () => toggleDep(p.name, p.selectable),
+                    }),
+                    h('span', { style: S.itemLabel }, p.name,
+                      p.kind === 'registry' && h('span', { style: S.badge }, t('depsRegistry')),
+                      p.kind === 'link' && h('span', { style: S.badge }, t('depsLink')),
+                      p.kind === 'builtin' && h('span', { style: S.badge }, t('depsBuiltin')),
+                      p.broken && h('span', { style: S.caution }, t('depsBroken'))),
+                    h('span', { style: S.itemSize }, p.spec || p.hint || '—'))),
+            depsProg.running && h('div', { style: S.progress }, h('i', { style: S.progressFill(depsProg.percent) })),
+            depsProg.running && h('div', { style: S.remote }, t('depsInstalling', { p: depsProg.percent, s: stageLabel(depsProg.stage) })),
+            h('div', { style: { ...S.btnRow, marginTop: 10 } },
+              h('button', {
+                style: S.btn(true, depsProg.running || busy === 'deps'),
+                disabled: depsProg.running || busy === 'deps' || !Object.values(depsSelected).some(Boolean),
+                onClick: confirmDepsInstall,
+              }, t('depsInstall')),
+              h('button', { style: S.btn(false, depsProg.running), disabled: depsProg.running, onClick: () => setDepsOpen(false) }, t('depsSkip')))),
 
           // Inline machine picker / pull confirm
           restoreOpen && h('div', { style: S.panel },
