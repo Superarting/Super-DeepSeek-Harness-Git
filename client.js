@@ -312,7 +312,7 @@ window.__ModuleLoader__.load({
       const syncing = push.running === true || pull.running === true
       const active = push.running ? push : (pull.running ? pull : undefined)
 
-      const startSync = async (op) => { previewSync(op) }
+      const startSync = async () => { previewSync() }
       const doSignIn = async () => {
         setBusy('signin'); setMsg(undefined)
         try {
@@ -355,7 +355,8 @@ window.__ModuleLoader__.load({
         if (!signedIn) { setMsg({ kind: 'err', text: t('needSignIn') }); return }
         setMsg(undefined); setMachinesLoading(true); setRestoreOpen(true)
         try {
-          const value = await api('machines')
+          // machines is a POST-only route on the host; do not use GET api().
+          const value = await post('machines', {})
           setMachines(value.machines ?? [])
         } catch (error) {
           setRestoreOpen(false)
@@ -379,7 +380,8 @@ window.__ModuleLoader__.load({
       const runUpdateCheck = async () => {
         setUpdateChecking(true)
         try {
-          const value = await api('update-check')
+          // update-check is POST-only on the host (same as machines/diff).
+          const value = await post('update-check', {})
           setUpdateInfo(value)
         } catch (error) { setMsg({ kind: 'err', text: `${t('updateFail')}: ${String(error.message ?? error)}` }) }
         setUpdateChecking(false)
@@ -394,25 +396,30 @@ window.__ModuleLoader__.load({
           setBusy('')
         }
       }
-      const previewSync = async (op) => {
+      const previewSync = async () => {
         if (!repo.trim()) { setMsg({ kind: 'err', text: t('needRepo') }); return }
         if (!signedIn) { setMsg({ kind: 'err', text: t('needSignIn') }); return }
-        setMsg(undefined)
+        setMsg(undefined); setBusy('diff')
         try {
-          const d = await api('diff')
+          // diff is POST-only on the host; GET would return "unknown op".
+          const d = await post('diff', {})
           setDiff(d)
           setPreviewOpen(true)
+          setConfirmOp('push')
         } catch (error) { setMsg({ kind: 'err', text: String(error.message ?? error) }) }
+        setBusy('')
       }
       const confirmSync = async (op) => {
         if (!diff) return
         const deletions = (diff.deletions || []).length
         if (op === 'pull' && deletions > 0 && !window.confirm(t('confirmOverwrite', { n: deletions }))) return
         setPreviewOpen(false)
+        setConfirmOpen(false)
         setBusy(op === 'push' ? 'push' : 'pull'); setMsg(undefined)
         try {
           await post(op, {})
           setDiff(null)
+          setConfirmOp(null)
           refresh(true)
         } catch (error) {
           setMsg({ kind: 'err', text: String(error.message ?? error) })
@@ -464,8 +471,8 @@ window.__ModuleLoader__.load({
 
         h('div', { style: S.block },
           h('div', { style: S.btnRow },
-            h('button', { style: S.btn(true, syncing || !signedIn), onClick: () => startSync('push') }, t('syncNow')),
-            h('button', { style: S.btn(false, syncing || !signedIn || busy === 'pull'), disabled: syncing || busy === 'pull', onClick: openRestore }, t('restorePick'))),
+            h('button', { style: S.btn(true, syncing || !signedIn || busy === 'diff'), disabled: syncing || !signedIn || busy === 'diff', onClick: () => startSync() }, t('syncNow')),
+            h('button', { style: S.btn(false, syncing || !signedIn || busy === 'pull'), disabled: syncing || busy === 'pull' || !signedIn, onClick: openRestore }, t('restorePick'))),
           active !== undefined && h('div', { style: S.progress }, h('i', { style: S.progressFill(active.percent) })),
           active !== undefined && h('div', { style: S.remote }, (push.running
             ? t('syncing', { p: push.percent })
@@ -473,6 +480,7 @@ window.__ModuleLoader__.load({
                 ? t('restoringFrom', { m: lastRestoreSource, p: pull.percent })
                 : t('restoring', { p: pull.percent })))),
           busy === 'pull' && !active && h('div', { style: S.remote }, t('restoring', { p: 1 })),
+          busy === 'diff' && h('div', { style: S.remote }, t('scanning')),
           account?.invalid === true && h('div', { style: S.msgErr }, t('tokenExpired')),
           msg !== undefined && h('div', { style: msg.kind === 'ok' ? S.msgOk : S.msgErr }, msg.text)),
 
@@ -490,8 +498,18 @@ window.__ModuleLoader__.load({
 
         h('div', { style: S.block },
           h('div', { style: S.blockTitle }, t('diffPreview'),
-            h('button', { style: { ...S.btn(false, syncing || !signedIn), ...S.miniBtn }, disabled: syncing || !signedIn, onClick: () => previewSync('push') }, t('syncNowAll'))),
+            h('button', { style: { ...S.btn(false, syncing || !signedIn || busy === 'diff'), ...S.miniBtn }, disabled: syncing || !signedIn || busy === 'diff', onClick: () => previewSync() }, t('syncNowAll'))),
           previewOpen && diff && renderDiffList(diff),
+          previewOpen && diff && h('div', { style: { ...S.btnRow, marginTop: 8 } },
+            h('button', {
+              style: S.btn(true, syncing || busy === 'push'),
+              disabled: syncing || busy === 'push',
+              onClick: () => confirmSync(confirmOp || 'push'),
+            }, t('startPush')),
+            h('button', {
+              style: S.btn(false, false),
+              onClick: () => { setPreviewOpen(false); setDiff(null); setConfirmOp(null); setConfirmOpen(false) },
+            }, t('cancel'))),
           !previewOpen && h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 4 } }, t('diffHint'))),
 
         h('div', { style: S.block },

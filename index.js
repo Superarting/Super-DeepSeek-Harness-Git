@@ -768,10 +768,13 @@ async function listRemoteMachines(config, token) {
 const UPDATE_REPO = 'Superarting/Super-DeepSeek-Harness-Git'
 const UPDATE_EXCLUDE = new Set(['.git', 'node_modules', '.DS_Store'])
 
+const { fileURLToPath } = await import('node:url')
+
 function localPluginDir() {
   // Running module lives in the installed clone (link: install), so updating
-  // files here updates the plugin in place.
-  return new URL('.', import.meta.url).pathname.replace(/\/$/, '')
+  // files here updates the plugin in place. fileURLToPath keeps Windows paths
+  // correct (avoids a leading "/" before the drive letter).
+  return fileURLToPath(new URL('.', import.meta.url)).replace(/[\\/]+$/, '')
 }
 
 async function localPackageVersion(fs) {
@@ -804,8 +807,11 @@ async function checkForUpdate(ctx, config) {
     'user-agent': 'super-deepseek-harness-git',
     ...(token ? { authorization: `Bearer ${token}` } : {}),
   }
+  // Must request raw bytes — the default JSON envelope has no `.version` field,
+  // which previously made every check look like "0.0.0 available".
   const meta = await fetch(`${API}/repos/${UPDATE_REPO}/contents/package.json?ref=${BRANCH}`, {
-    headers, signal: AbortSignal.timeout(30_000),
+    headers: { ...headers, accept: 'application/vnd.github.raw' },
+    signal: AbortSignal.timeout(30_000),
   })
   if (!meta.ok) throw new Error(`GitHub API ${meta.status}: cannot read the source repository`)
   const pkg = JSON.parse(Buffer.from(await meta.arrayBuffer()).toString('utf8'))
@@ -855,9 +861,68 @@ async function applyUpdate(ctx, config, onStage) {
     done += 1
     if (done % 5 === 0 || done === total) onStage(15 + Math.round((done / Math.max(1, total)) * 80), 'download')
   }
+  // Reinstall deps when package.json / lockfile changed so other machines
+  // pick up dependency bumps after "一键更新".
+  const pkgTouched = blobs.some((entry) => entry.path === 'package.json' || entry.path === 'pnpm-lock.yaml')
+  if (pkgTouched) {
+    onStage(92, 'deps')
+    try {
+      await reinstallPluginDeps(fs, path, target)
+    } catch (error) {
+      // Non-fatal: source files are already updated; user can re-run install.sh.
+      console.warn('[super-dsh-git] post-update pnpm install failed:', error?.message ?? error)
+    }
+  }
   onStage(100, 'done')
   const version = await localPackageVersion(fs)
   return { ok: true, updated, total, version, restartRequired: updated > 0 }
+}
+
+/** Best-effort pnpm install inside the plugin dir using DSH's bundled runtime. */
+async function reinstallPluginDeps(fs, path, target) {
+  const { spawn } = await import('node:child_process')
+  const { dir: dshHome } = dshDir()
+  const candidates = []
+  const appRoots = [
+    '/Applications/DSH NEXT.app/Contents/Resources',
+    '/Applications/DeepSeek Harness.app/Contents/Resources',
+    '/Applications/SuperAPP/DeepSeek Harness.app/Contents/Resources',
+  ]
+  for (const root of appRoots) {
+    for (const arch of ['x64', 'arm64', '']) {
+      const base = arch
+        ? path.join(root, 'runtime', arch, 'primary-runtime/dependencies')
+        : path.join(root, 'runtime/primary-runtime/dependencies')
+      candidates.push({
+        node: path.join(base, 'node/bin/node'),
+        pnpm: path.join(base, 'pnpm/bin/pnpm.cjs'),
+      })
+    }
+  }
+  candidates.push({
+    node: path.join(dshHome, 'dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node'),
+    pnpm: path.join(dshHome, 'dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.cjs'),
+  })
+  let nodeBin
+  let pnpmScript
+  for (const c of candidates) {
+    if (await fs.promises.access(c.node).then(() => true, () => false)
+      && await fs.promises.access(c.pnpm).then(() => true, () => false)) {
+      nodeBin = c.node
+      pnpmScript = c.pnpm
+      break
+    }
+  }
+  if (!nodeBin) return
+  await new Promise((resolve, reject) => {
+    const child = spawn(nodeBin, [pnpmScript, 'install'], {
+      cwd: target,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      stdio: 'ignore',
+    })
+    child.on('error', reject)
+    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`pnpm install exited ${code}`))))
+  })
 }
 
 // ---------- account state ----------
@@ -917,12 +982,23 @@ async function saveConfig(ctx, patch) {
 
 // ---------- routes ----------
 
+/** Ops that only read state: accept both GET and POST so older/newer clients
+ * do not hit "unknown op" when the HTTP method disagrees. */
+const READ_OPS = new Set(['list', 'state', 'diff', 'history', 'backup-list', 'update-check', 'machines'])
+
 async function routeRequest(ctx, config, request) {
   const url = new URL(request.url)
   const op = url.searchParams.get('op') ?? ''
-  if (request.method === 'POST') {
-    let body = {}
+  const method = request.method ?? 'GET'
+  let body = {}
+  if (method === 'POST') {
     try { body = await request.json() } catch { /* empty ok */ }
+  } else if (method !== 'GET' && method !== 'HEAD') {
+    return Response.json({ ok: false, message: `method ${method} not allowed` }, { status: 405 })
+  }
+
+  // ---- mutating ops: POST only ----
+  if (method === 'POST') {
     if (op === 'signin') {
       const token = String(body.token ?? '').trim()
       if (token.length < 20) return Response.json({ ok: false, message: 'token looks too short' }, { status: 400 })
@@ -943,33 +1019,13 @@ async function routeRequest(ctx, config, request) {
         patch.itemStates = Object.fromEntries(Object.entries(body.itemStates).filter(([, v]) => typeof v === 'boolean'))
       }
       await saveConfig(ctx, patch)
-      // Remember non-empty repo URLs for the address history dropdown.
       if (patch.repoUrl) {
         const { fs } = await nodeModules()
         const mirror = await readMirror(fs)
-        const history = [patch.repoUrl, ...(mirror.repoHistory ?? []).filter((url) => url !== patch.repoUrl)].slice(0, 5)
+        const history = [patch.repoUrl, ...(mirror.repoHistory ?? []).filter((u) => u !== patch.repoUrl)].slice(0, 5)
         await writeMirror(fs, { repoHistory: history })
       }
       return Response.json({ ok: true })
-    }
-    if (op === 'diff') {
-      const token = await readToken(ctx)
-      if (token === undefined) return Response.json({ ok: false, message: 'not signed in' }, { status: 401 })
-      if (!config.repoUrl) return Response.json({ ok: false, message: 'repository not configured' }, { status: 400 })
-      const preview = await runDiff(ctx, config)
-      return Response.json({ ok: true, ...preview })
-    }
-    if (op === 'history') {
-      const { fs } = await nodeModules()
-      return Response.json({ ok: true, history: await readHistory(fs) })
-    }
-    if (op === 'backup-list') {
-      const { fs } = await nodeModules()
-      return Response.json({ ok: true, backups: await readBackupList(fs) })
-    }
-    if (op === 'update-check') {
-      const status = await checkForUpdate(ctx, config)
-      return Response.json({ ok: true, ...status })
     }
     if (op === 'update-apply') {
       if (progress.get('update')?.running === true) return Response.json({ ok: false, message: 'update already running' }, { status: 409 })
@@ -982,15 +1038,6 @@ async function routeRequest(ctx, config, request) {
         setProgress('update', { running: false, percent: 100, stage: 'error', error: String(error?.message ?? error), finishedAt: Date.now() })
       }
       return Response.json({ ok: true, started: true })
-    }
-    if (op === 'machines') {
-      const token = await readToken(ctx)
-      if (token === undefined) return Response.json({ ok: false, message: 'not signed in' }, { status: 401 })
-      if (!config.repoUrl) return Response.json({ ok: false, message: 'repository not configured' }, { status: 400 })
-      const { fs } = await nodeModules()
-      const self = await machineInfo(fs)
-      const machines = await listRemoteMachines(config, token)
-      return Response.json({ ok: true, machines, self: { id: self.id, name: self.name } })
     }
     if (op === 'push' || op === 'pull') {
       const kind = op
@@ -1020,36 +1067,69 @@ async function routeRequest(ctx, config, request) {
       return Response.json({ ok: true, started: true })
     }
   }
-  if (op === 'list') {
-    const { all } = await effectiveItems(config, true)
-    return Response.json({
-      ok: true,
-      items: all.map((item) => ({
-        id: item.id, group: item.group, label: item.label, size: item.size ?? 0,
-        discovered: item.discovered === true,
-        enabled: itemEnabled(config, item),
-      })),
-    })
-  }
-  if (op === 'state') {
-    const push = progress.get('push') ?? { running: false, percent: 0 }
-    const pull = progress.get('pull') ?? { running: false, percent: 0 }
-    const update = progress.get('update') ?? { running: false, percent: 0 }
-    if (url.searchParams.get('light') === '1') {
-      return Response.json({ ok: true, account: { signedIn: Boolean(config.accountLogin) }, repoUrl: config.repoUrl, push, pull, update })
+
+  // ---- read ops: GET or POST ----
+  if (READ_OPS.has(op)) {
+    if (op === 'list') {
+      const { all } = await effectiveItems(config, true)
+      return Response.json({
+        ok: true,
+        items: all.map((item) => ({
+          id: item.id, group: item.group, label: item.label, size: item.size ?? 0,
+          discovered: item.discovered === true,
+          enabled: itemEnabled(config, item),
+        })),
+      })
     }
-    const token = await readToken(ctx)
-    const account = await accountState(token, config.accountLogin)
-    const remote = account.signedIn ? await remoteHead(config, token) : undefined
-    const { fs } = await nodeModules()
-    const selfMachine = await machineInfo(fs)
-    return Response.json({
-      ok: true, account, repoUrl: config.repoUrl, push, pull, remote, profile: dshDir().profile,
-      history: await readHistory(fs), backups: await readBackupList(fs),
-      repoHistory: (await readMirror(fs)).repoHistory ?? [],
-      machine: { id: selfMachine.id, name: selfMachine.name },
-    })
+    if (op === 'state') {
+      const push = progress.get('push') ?? { running: false, percent: 0 }
+      const pull = progress.get('pull') ?? { running: false, percent: 0 }
+      const update = progress.get('update') ?? { running: false, percent: 0 }
+      if (url.searchParams.get('light') === '1') {
+        return Response.json({ ok: true, account: { signedIn: Boolean(config.accountLogin) }, repoUrl: config.repoUrl, push, pull, update })
+      }
+      const token = await readToken(ctx)
+      const account = await accountState(token, config.accountLogin)
+      const remote = account.signedIn ? await remoteHead(config, token) : undefined
+      const { fs } = await nodeModules()
+      const selfMachine = await machineInfo(fs)
+      return Response.json({
+        ok: true, account, repoUrl: config.repoUrl, push, pull, remote, profile: dshDir().profile,
+        history: await readHistory(fs), backups: await readBackupList(fs),
+        repoHistory: (await readMirror(fs)).repoHistory ?? [],
+        machine: { id: selfMachine.id, name: selfMachine.name },
+      })
+    }
+    if (op === 'diff') {
+      const token = await readToken(ctx)
+      if (token === undefined) return Response.json({ ok: false, message: 'not signed in' }, { status: 401 })
+      if (!config.repoUrl) return Response.json({ ok: false, message: 'repository not configured' }, { status: 400 })
+      const preview = await runDiff(ctx, config)
+      return Response.json({ ok: true, ...preview })
+    }
+    if (op === 'history') {
+      const { fs } = await nodeModules()
+      return Response.json({ ok: true, history: await readHistory(fs) })
+    }
+    if (op === 'backup-list') {
+      const { fs } = await nodeModules()
+      return Response.json({ ok: true, backups: await readBackupList(fs) })
+    }
+    if (op === 'update-check') {
+      const status = await checkForUpdate(ctx, config)
+      return Response.json({ ok: true, ...status })
+    }
+    if (op === 'machines') {
+      const token = await readToken(ctx)
+      if (token === undefined) return Response.json({ ok: false, message: 'not signed in' }, { status: 401 })
+      if (!config.repoUrl) return Response.json({ ok: false, message: 'repository not configured' }, { status: 400 })
+      const { fs } = await nodeModules()
+      const self = await machineInfo(fs)
+      const machines = await listRemoteMachines(config, token)
+      return Response.json({ ok: true, machines, self: { id: self.id, name: self.name } })
+    }
   }
+
   return Response.json({ ok: false, message: 'unknown op' }, { status: 400 })
 }
 

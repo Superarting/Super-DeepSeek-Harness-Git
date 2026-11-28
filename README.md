@@ -82,6 +82,7 @@ ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" \
 
 | 版本 | 说明 |
 |---|---|
+| 1.3.3 | 修复恢复/同步/检查更新报 `unknown op`(前端 GET 与后端 POST 不一致);读操作双方法兼容;修复自更新版本检测(raw package.json);同步预览后可确认推送;更新后自动尝试 pnpm install;install.sh 支持 DSH NEXT.app |
 | 1.3.2 | 仓库地址输入框历史记录(最近5条,聚焦即出下拉);修复恢复时误跳过 wb-market/meta.json;修复推送 sanitizeKey 引用错误;核心功能全面审计 28 项通过 |
 | 1.3.1 | 插件自更新:设置里新增「插件更新」卡片,一键检查/应用源码仓库的新版本(带进度),其他机器可远程获取更新 |
 | 1.3.0 | 多机共用一仓:仓库布局改为 machines/<机器ID>/ 命名空间,多机推送互不覆盖;恢复时可选来源机器;profile 绝对路径推送自动脱敏(__DSH_HOME__),新机恢复自动映射本机路径;兼容官方/社区版(DSH_HOME/DSH_PROFILE 环境变量);恢复全程进度条;兼容旧版仓库布局 |

@@ -70,30 +70,42 @@ ELECTRON_HINT=""
 NODE_CANDIDATES=()
 [[ -n "${DSH_NODE_EXECUTABLE:-}" ]] && NODE_CANDIDATES+=("$DSH_NODE_EXECUTABLE")
 NODE_CANDIDATES+=("$DSH_HOME/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node")
-# DeepSeek Harness 应用内 Electron 主程序(路径自动探测,含旧版/新版两种安装位置):
+# DeepSeek Harness / DSH NEXT 应用内 node 与 Electron(路径自动探测):
 APP_CANDIDATES=("${DSH_APP_DIR:-}")
 for base in "/Applications" "$HOME/Applications"; do
-  APP_CANDIDATES+=("$base/SuperAPP/DeepSeek Harness.app" "$base/DeepSeek Harness.app")
+  APP_CANDIDATES+=("$base/DSH NEXT.app" "$base/SuperAPP/DeepSeek Harness.app" "$base/DeepSeek Harness.app")
 done
 for app in "${APP_CANDIDATES[@]}"; do
-  [[ -n "$app" ]] || continue
-  NODE_CANDIDATES+=("$app/Contents/MacOS/DeepSeek Harness")
+  [[ -n "$app" && -d "$app" ]] || continue
+  # Bundled node first (stable), then Electron binary as fallback.
+  for arch in x64 arm64; do
+    NODE_CANDIDATES+=("$app/Contents/Resources/runtime/$arch/primary-runtime/dependencies/node/bin/node")
+  done
+  NODE_CANDIDATES+=("$app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node")
+  for bin in "DSH NEXT" "DeepSeek Harness"; do
+    NODE_CANDIDATES+=("$app/Contents/MacOS/$bin")
+  done
 done
 # 仍找不到时全盘 Spotlight 搜索(仅 macOS):
 if command -v mdfind >/dev/null 2>&1; then
   while IFS= read -r app; do
-    NODE_CANDIDATES+=("$app/Contents/MacOS/DeepSeek Harness")
-  done < <(mdfind "kMDItemFSName == 'DeepSeek Harness.app'" 2>/dev/null | head -3)
+    for arch in x64 arm64; do
+      NODE_CANDIDATES+=("$app/Contents/Resources/runtime/$arch/primary-runtime/dependencies/node/bin/node")
+    done
+    NODE_CANDIDATES+=("$app/Contents/MacOS/DSH NEXT" "$app/Contents/MacOS/DeepSeek Harness")
+  done < <(mdfind "kMDItemFSName == 'DSH NEXT.app' || kMDItemFSName == 'DeepSeek Harness.app'" 2>/dev/null | head -5)
 fi
 NODE_CANDIDATES+=("$(command -v node 2>/dev/null || true)")
 for cand in "${NODE_CANDIDATES[@]}"; do
   [[ -n "$cand" && -x "$cand" ]] || continue
-  NODE_BIN="$cand"
-  case "$cand" in *".app/"*) ELECTRON_HINT="(Electron,经 ELECTRON_RUN_AS_NODE 调用)";; esac
-  break
+  if ELECTRON_RUN_AS_NODE=1 "$cand" -p "1+1" >/dev/null 2>&1; then
+    NODE_BIN="$cand"
+    case "$cand" in *".app/"*) ELECTRON_HINT="(Electron/DSH runtime,经 ELECTRON_RUN_AS_NODE 调用)";; esac
+    break
+  fi
 done
-if [[ -z "$NODE_BIN" ]] || ! ELECTRON_RUN_AS_NODE=1 "$NODE_BIN" -p "1+1" >/dev/null 2>&1; then
-  echo "✘ 找不到可用的 node(尝试过: DSH 运行时、DeepSeek Harness.app、系统 PATH)。" >&2
+if [[ -z "$NODE_BIN" ]]; then
+  echo "✘ 找不到可用的 node(尝试过: DSH 运行时、DSH NEXT.app、DeepSeek Harness.app、系统 PATH)。" >&2
   echo "  可设置 DSH_NODE_EXECUTABLE 指定后重试。" >&2
   exit 1
 fi
@@ -102,12 +114,25 @@ echo "② node: $NODE_BIN $ELECTRON_HINT"
 # ---------- ③ 自动定位 pnpm 并安装插件依赖 ----------
 PNPM_SCRIPT=""
 PNPM_CANDIDATES=("${DSH_PNPM_SCRIPT:-}")
-for base in "$DSH_HOME" /Applications/SuperAPP/DeepSeek\ Harness.app/Contents/Resources /Applications/DeepSeek\ Harness.app/Contents/Resources; do
+for base in \
+  "$DSH_HOME" \
+  "/Applications/DSH NEXT.app/Contents/Resources" \
+  "$HOME/Applications/DSH NEXT.app/Contents/Resources" \
+  "/Applications/SuperAPP/DeepSeek Harness.app/Contents/Resources" \
+  "/Applications/DeepSeek Harness.app/Contents/Resources"
+do
   [[ -n "$base" ]] || continue
-  PNPM_CANDIDATES+=("$base/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.cjs" \
-                    "$base/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs" \
-                    "$base/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.cjs" \
-                    "$base/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.mjs")
+  for arch in x64 arm64 ""; do
+    if [[ -n "$arch" ]]; then
+      PNPM_CANDIDATES+=("$base/runtime/$arch/primary-runtime/dependencies/pnpm/bin/pnpm.cjs" \
+                        "$base/runtime/$arch/primary-runtime/dependencies/pnpm/bin/pnpm.mjs")
+    else
+      PNPM_CANDIDATES+=("$base/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.cjs" \
+                        "$base/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs" \
+                        "$base/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.cjs" \
+                        "$base/dsh-runtimes/dsh-primary-runtime/dependencies/pnpm/bin/pnpm.mjs")
+    fi
+  done
 done
 for cand in "${PNPM_CANDIDATES[@]}"; do
   [[ -n "$cand" && -f "$cand" ]] && { PNPM_SCRIPT="$cand"; break; }
