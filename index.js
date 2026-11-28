@@ -66,6 +66,40 @@ function dshDir() {
   return { dir, profileDir: `${dir}/profiles/${profile}`, profile }
 }
 
+/** Detect official DeepSeek Harness vs community DSH NEXT (best-effort). */
+async function detectEdition() {
+  const { fs } = await nodeModules()
+  const exec = String(process.execPath ?? '')
+  const envEdition = String(process.env.DSH_EDITION ?? process.env.DSH_CHANNEL ?? '').toLowerCase()
+  const hm = home()
+  const appHints = [
+    { id: 'community-next', label: 'DSH NEXT / 社区版', paths: [`/Applications/DSH NEXT.app`, `${hm}/Applications/DSH NEXT.app`] },
+    { id: 'official', label: 'DeepSeek Harness 官网版', paths: [`/Applications/DeepSeek Harness.app`, `${hm}/Applications/DeepSeek Harness.app`, `/Applications/SuperAPP/DeepSeek Harness.app`] },
+  ]
+  if (/dsh.?next/i.test(exec) || envEdition.includes('next') || envEdition.includes('community')) {
+    return { id: 'community-next', label: 'DSH NEXT / 社区版', home: dshDir().dir, profile: dshDir().profile }
+  }
+  if (/DeepSeek Harness/i.test(exec) || envEdition.includes('official')) {
+    return { id: 'official', label: 'DeepSeek Harness 官网版', home: dshDir().dir, profile: dshDir().profile }
+  }
+  for (const hint of appHints) {
+    for (const p of hint.paths) {
+      try {
+        await fs.promises.access(p)
+        return { id: hint.id, label: hint.label, home: dshDir().dir, profile: dshDir().profile }
+      } catch { /* try next */ }
+    }
+  }
+  return { id: 'unknown', label: 'DeepSeek Harness', home: dshDir().dir, profile: dshDir().profile }
+}
+
+/** Auto-discovered entries that are usually unsafe / useless to sync. */
+const CAUTION_DISCOVERED = new Set([
+  'electron-user-data', 'logs', 'recovery', 'prompt-inject.md', 'redteam',
+  'settings.yaml.imported', 'dsh-purge', 'dsh-purge-community', 'dsh-session-archive',
+  'remote-web-ui-relay-bridge.json', 'desktop-window-state.json',
+])
+
 // ---------- persistent, profile-independent settings mirror ----------
 
 function settingsPath() {
@@ -284,8 +318,11 @@ async function discoverItems() {
   try { entries = await fs.promises.readdir(top, { withFileTypes: true }) } catch { return found }
   for (const entry of entries) {
     if (RESERVED_TOP.has(entry.name) || entry.name.startsWith('.')) continue
+    const caution = CAUTION_DISCOVERED.has(entry.name)
     found.push({
       id: `d:${entry.name}`, group: 'discovered', label: entry.name, discovered: true, enabledDefault: false,
+      caution,
+      hint: caution ? 'cache/logs/runtime — usually skip' : undefined,
       entries: [{ from: `${top}/${entry.name}`, key: `.dsh/${entry.name}` }],
     })
     if (found.length >= DISCOVER_MAX) break
@@ -577,6 +614,8 @@ async function runPush(ctx, config, token, onStage) {
   }
 
   // meta.json: machine registry entry for the restore picker.
+  const edition = await detectEdition()
+  const pluginVersion = await localPackageVersion(fs).catch(() => '0.0.0')
   const meta = {
     id: machine.id,
     name: machine.name,
@@ -584,6 +623,10 @@ async function runPush(ctx, config, token, onStage) {
     home: HOME_PLACEHOLDER,
     items: files.length,
     lastPushAt: Date.now(),
+    edition: edition.id,
+    editionLabel: edition.label,
+    pluginVersion,
+    profile: dshDir().profile,
   }
   {
     const content = Buffer.from(JSON.stringify(meta, null, 2), 'utf8')
@@ -754,6 +797,9 @@ async function listRemoteMachines(config, token) {
           m.name = meta.name ?? m.name
           m.platform = meta.platform ?? ''
           m.lastPushAt = meta.lastPushAt ?? 0
+          m.edition = meta.editionLabel ?? meta.edition ?? ''
+          m.pluginVersion = meta.pluginVersion ?? ''
+          m.profile = meta.profile ?? ''
         }
       } catch { /* meta optional */ }
     } else {
@@ -1077,6 +1123,8 @@ async function routeRequest(ctx, config, request) {
         items: all.map((item) => ({
           id: item.id, group: item.group, label: item.label, size: item.size ?? 0,
           discovered: item.discovered === true,
+          caution: item.caution === true,
+          hint: item.hint,
           enabled: itemEnabled(config, item),
         })),
       })
@@ -1093,11 +1141,25 @@ async function routeRequest(ctx, config, request) {
       const remote = account.signedIn ? await remoteHead(config, token) : undefined
       const { fs } = await nodeModules()
       const selfMachine = await machineInfo(fs)
+      const edition = await detectEdition()
+      let peerActivity = { newerPeers: 0, peers: [] }
+      if (account.signedIn && config.repoUrl && token) {
+        try {
+          const machines = await listRemoteMachines(config, token)
+          const selfMeta = machines.find((m) => m.id === selfMachine.id)
+          const selfAt = selfMeta?.lastPushAt ?? 0
+          const peers = machines.filter((m) => m.id !== selfMachine.id && (m.lastPushAt ?? 0) > selfAt)
+          peerActivity = { newerPeers: peers.length, peers: peers.map((p) => ({ id: p.id, name: p.name, lastPushAt: p.lastPushAt })) }
+        } catch { /* optional */ }
+      }
       return Response.json({
         ok: true, account, repoUrl: config.repoUrl, push, pull, remote, profile: dshDir().profile,
         history: await readHistory(fs), backups: await readBackupList(fs),
         repoHistory: (await readMirror(fs)).repoHistory ?? [],
         machine: { id: selfMachine.id, name: selfMachine.name },
+        edition,
+        peerActivity,
+        pluginVersion: await localPackageVersion(fs),
       })
     }
     if (op === 'diff') {
@@ -1126,7 +1188,14 @@ async function routeRequest(ctx, config, request) {
       const { fs } = await nodeModules()
       const self = await machineInfo(fs)
       const machines = await listRemoteMachines(config, token)
-      return Response.json({ ok: true, machines, self: { id: self.id, name: self.name } })
+      const recommended = machines[0] ?? null
+      return Response.json({
+        ok: true,
+        machines,
+        self: { id: self.id, name: self.name },
+        recommended: recommended ? { id: recommended.id, name: recommended.name } : null,
+        single: machines.length === 1,
+      })
     }
   }
 

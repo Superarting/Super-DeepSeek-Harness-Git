@@ -1,11 +1,9 @@
 /**
  * Client half of the Super-DeepSeek-Harness Git bundle.
  *
- * Registers one section into the Settings window (`settings.section`, id
- * "super-dsh-git", placed last): left-nav entry "GitHub 同步" with a GitHub
- * mark icon, right pane with account sign-in, repository field, push/pull
- * with live progress, and the itemized sync checklist. All styling is inline
- * (React style objects) so host stylesheets cannot distort the layout.
+ * Settings section "GitHub 同步": account, repo, push/pull with live progress,
+ * item checklist, plugin self-update. Compatible with official DeepSeek Harness
+ * and community DSH NEXT builds (host resolves DSH_HOME / DSH_PROFILE).
  */
 
 window.__ModuleLoader__.load({
@@ -14,151 +12,195 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
 
-    // ---------- locale ----------
+    const STAGE_ZH = {
+      start: '准备中', collect: '收集文件', blobs: '上传/下载文件', 'tree-read': '读取远端树',
+      tree: '构建目录树', commit: '创建提交', ref: '更新分支', download: '下载文件',
+      deps: '安装依赖', done: '完成', error: '出错',
+    }
+    const STAGE_EN = {
+      start: 'Preparing', collect: 'Collecting', blobs: 'Transferring', 'tree-read': 'Reading remote',
+      tree: 'Building tree', commit: 'Committing', ref: 'Updating ref', download: 'Downloading',
+      deps: 'Installing deps', done: 'Done', error: 'Error',
+    }
+
     const DICTS = {
       en: {
         nav: 'GitHub sync',
-        intro: 'Back up your DeepSeek Harness setup to a private GitHub repository, and restore it on any new machine.',
+        intro: 'Back up this machine’s DeepSeek Harness setup to your private GitHub repo. Multi-machine safe: each PC keeps its own snapshot namespace. Works on official and community (DSH NEXT) builds.',
         account: 'GitHub account',
         notSignedIn: 'Not signed in',
         signIn: 'Sign in',
         signOut: 'Sign out',
         tokenLabel: 'Fine-grained personal access token',
-        tokenHint: 'Repository access: only your sync repo · Contents: Read and write',
-        repoLabel: 'Repository (https://github.com/user/repo)',
-        syncNow: 'Sync now',
-        syncNowAll: 'Sync all',
-        restore: 'Restore from repo',
-        restorePick: 'Restore…',
+        tokenHint: 'Repo access: your sync repo only · Contents: Read and write',
+        repoLabel: 'Backup repository',
+        repoSave: 'Save',
+        repoSaved: 'Repository saved',
+        syncNow: 'Push to cloud',
+        pullLocal: 'Update local',
+        restore: 'Update local',
+        restorePick: 'Update local',
         chooseMachine: 'Choose source machine',
         thisMachine: 'This machine',
-        noMachines: 'No machine snapshots found. Push from a machine first.',
-        restoringFrom: 'Restoring from "{m}"… {p}%',
-        syncing: 'Pushing… {p}%',
-        restoring: 'Restoring… {p}%',
+        noMachines: 'No machine snapshots yet — push from a machine first.',
+        restoringFrom: 'Updating local from "{m}"… {p}%',
+        syncing: 'Pushing… {p}% · {s}',
+        restoring: 'Updating local… {p}% · {s}',
         pushDone: 'Pushed to GitHub ✓',
-        pullDone: 'Restored — restart DeepSeek Harness to apply',
+        pushDoneSummary: 'Pushed ✓ · +{a} ~{m} -{d} · {n} files',
+        pullDone: 'Local updated — restart DeepSeek Harness / DSH NEXT to apply',
+        pullDoneRestart: 'Please restart the app to load restored config',
         failed: 'Failed',
         whatSync: 'Sync items',
-        reloadItems: 'Rescan ~/.dsh',
-        scanning: 'Scanning…',
-        scanDone: 'Scan complete · {n} items ({a} auto-discovered)',
+        coreItems: 'Core',
+        discoveredItems: 'Auto-discovered',
+        showDiscovered: 'Show auto-discovered ({n})',
+        hideDiscovered: 'Hide auto-discovered',
+        cautionHint: 'Usually skip — cache/logs/runtime',
+        reloadItems: 'Rescan',
+        scanning: 'Working…',
+        scanDone: 'Scan complete · {n} items ({a} auto)',
         scanFailed: 'Scan failed',
         discovered: 'auto',
         lastCommit: 'Remote',
-        syncHistory: 'Sync history',
-        noHistory: 'No sync history yet.',
+        syncHistory: 'History',
+        noHistory: 'No history yet.',
         historyOpPush: 'Push',
-        historyOpPull: 'Restore',
+        historyOpPull: 'Pull',
         historyStatusOk: 'OK',
         historyStatusErr: 'Error',
-        diffPreview: 'Diff preview',
+        diffPreview: 'Change preview',
         diffAdd: '+ Add',
         diffMod: '~ Modify',
         diffDel: '- Delete',
-        confirmOverwrite: 'This will overwrite {n} local file(s) with remote content. Continue?',
+        confirmOverwrite: 'This will overwrite local files with “{m}”. Continue?',
+        confirmPullTitle: 'Confirm update local',
+        confirmPushTitle: 'Confirm push',
         cancel: 'Cancel',
         confirm: 'Confirm',
         needRepo: 'Set the repository first',
         needSignIn: 'Sign in first',
-        localRepo: 'Private repo only · credentials never sync · WeChat: Susuperoo',
+        localRepo: 'Private repo only · credentials never sync',
         confirmSignOut: 'Sign out of GitHub on this machine?',
-        tokenExpired: 'Token expired or revoked — please sign in again.',
+        tokenExpired: 'Token expired — sign in again.',
         selfUpdate: 'Plugin update',
         curVer: 'Installed',
-        latestVer: 'Latest',
-        checkUpdate: 'Check for updates',
+        checkUpdate: 'Check',
         checking: 'Checking…',
         upToDate: 'Up to date ✓',
-        updateAvail: 'Update available: {c} → {l}',
-        applyUpdate: 'Update now',
-        updating: 'Updating… {p}%',
-        updateDone: 'Updated to v{v} — reload the plugin (Plugins page toggle) to apply',
+        updateAvail: 'Update {c} → {l}',
+        applyUpdate: 'Update plugin',
+        updating: 'Updating plugin… {p}%',
+        updateDone: 'Plugin v{v} ready — toggle plugin or restart',
         updateFail: 'Update failed',
-        diffHint: 'Click "Sync all" to preview which files will be uploaded/deleted before syncing.',
-        diffNone: 'No changes.',
-        diffTitle: 'Pending changes',
-        startPush: 'Push now',
-        diffSection: 'Diff preview',
+        diffHint: 'Push opens a preview first; confirm to upload.',
+        diffNone: 'No changes — local matches this machine’s remote snapshot.',
+        startPush: 'Confirm push',
+        peerHint: 'Other machine(s) pushed more recently. Consider Update local first if you need their config.',
+        edition: 'Runtime',
+        dismiss: 'Dismiss',
+        latestMachine: 'Latest',
+        pullLatest: 'Update from latest',
+        machineEmptyHint: 'Push on at least one machine before updating local.',
+        closeMsg: '×',
       },
       zh: {
         nav: 'GitHub 同步',
-        intro: '把你的 DeepSeek Harness 全局配置备份到私有 GitHub 仓库;换新电脑时一键恢复。',
+        intro: '把本机 DeepSeek Harness 配置备份到你的私有 GitHub 仓库。多机互不覆盖（每台机器独立命名空间）。兼容官网版与社区版（DSH NEXT）。',
         account: 'GitHub 账户',
         notSignedIn: '未登录',
         signIn: '登录',
         signOut: '退出登录',
         tokenLabel: '细粒度个人访问令牌',
-        tokenHint: 'Repository access:仅你的同步仓库 · Contents:Read and write',
-        repoLabel: '仓库地址(https://github.com/user/repo)',
-        syncNow: '立即同步',
-        syncNowAll: '同步全部',
-        restore: '从仓库恢复',
-        restorePick: '恢复…',
-        chooseMachine: '选择恢复来源(机器)',
+        tokenHint: 'Repository access:仅备份仓库 · Contents:Read and write',
+        repoLabel: '备份仓库地址',
+        repoSave: '保存',
+        repoSaved: '仓库地址已保存',
+        syncNow: '推送到云端',
+        pullLocal: '同步更新本地',
+        restore: '同步更新本地',
+        restorePick: '同步更新本地',
+        chooseMachine: '选择恢复来源（机器）',
         thisMachine: '本机',
-        noMachines: '仓库中还没有任何机器快照，请先在机器上推送。',
-        restoringFrom: '正在从「{m}」恢复… {p}%',
-        syncing: '推送中… {p}%',
-        restoring: '恢复中… {p}%',
+        noMachines: '仓库中还没有任何机器快照，请先在某台机器上「推送到云端」。',
+        restoringFrom: '正在从「{m}」更新本地… {p}%',
+        syncing: '推送中… {p}% · {s}',
+        restoring: '更新本地… {p}% · {s}',
         pushDone: '已推送到 GitHub ✓',
-        pullDone: '已恢复 —— 重启 DeepSeek Harness 后生效',
+        pushDoneSummary: '已推送 ✓ · +{a} ~{m} -{d} · 共 {n} 个文件',
+        pullDone: '本地已更新 —— 请重启 DeepSeek Harness / DSH NEXT 生效',
+        pullDoneRestart: '请重启应用以加载恢复后的配置',
         failed: '失败',
         whatSync: '同步内容',
-        reloadItems: '重新扫描 ~/.dsh',
-        scanning: '扫描中…',
-        scanDone: '扫描完成 · 共 {n} 项(自动发现 {a} 项)',
+        coreItems: '核心项',
+        discoveredItems: '自动发现',
+        showDiscovered: '展开自动发现（{n}）',
+        hideDiscovered: '收起自动发现',
+        cautionHint: '一般不同步（缓存/日志/运行时）',
+        reloadItems: '重新扫描',
+        scanning: '处理中…',
+        scanDone: '扫描完成 · 共 {n} 项（自动发现 {a}）',
         scanFailed: '扫描失败',
         discovered: '自动发现',
         lastCommit: '远端',
         syncHistory: '同步历史',
         noHistory: '暂无同步历史。',
         historyOpPush: '推送',
-        historyOpPull: '恢复',
+        historyOpPull: '拉取',
         historyStatusOk: '成功',
         historyStatusErr: '失败',
         diffPreview: '变更预览',
         diffAdd: '+ 新增',
         diffMod: '~ 变更',
         diffDel: '- 删除',
-        confirmOverwrite: '恢复将覆盖本地 {n} 个文件，确定继续？',
+        confirmOverwrite: '将用「{m}」的快照覆盖本机已勾选项，确定继续？',
+        confirmPullTitle: '确认同步更新本地',
+        confirmPushTitle: '确认推送到云端',
         cancel: '取消',
         confirm: '确定',
-        needRepo: '请先填写仓库地址',
+        needRepo: '请先填写并保存仓库地址',
         needSignIn: '请先登录',
-        localRepo: '仅私有仓库 · 凭证永不同步 · 微信号:Susuperoo',
-        confirmSignOut: '在这台电脑上退出 GitHub 登录?',
-        tokenExpired: '令牌已失效或被撤销，请重新登录。',
+        localRepo: '仅私有仓库 · 凭证永不同步',
+        confirmSignOut: '在这台电脑上退出 GitHub 登录？',
+        tokenExpired: '令牌已失效，请重新登录。',
         selfUpdate: '插件更新',
         curVer: '已安装',
-        latestVer: '最新',
         checkUpdate: '检查更新',
         checking: '检查中…',
         upToDate: '已是最新 ✓',
-        updateAvail: '有可用更新：{c} → {l}',
-        applyUpdate: '一键更新',
-        updating: '更新中… {p}%',
-        updateDone: '已更新到 v{v} —— 请在插件页关闭/开启本插件(或重启)生效',
+        updateAvail: '有更新 {c} → {l}',
+        applyUpdate: '一键更新插件',
+        updating: '更新插件… {p}%',
+        updateDone: '插件已更新到 v{v} —— 请开关插件或重启生效',
         updateFail: '更新失败',
-        diffHint: '点击「同步全部」先预览将要上传/删除的文件，确认后才会执行同步。',
-        diffNone: '无变更，本地与远端一致。',
-        diffTitle: '待同步变更',
-        startPush: '立即推送',
-        diffSection: '变更预览',
+        diffHint: '点击「推送到云端」先预览变更，确认后再上传。',
+        diffNone: '无变更，本机与远端本机快照一致。',
+        startPush: '确认推送',
+        peerHint: '其他机器最近有推送。若需要它们的配置，请先「同步更新本地」。',
+        edition: '运行环境',
+        dismiss: '关闭',
+        latestMachine: '最新',
+        pullLatest: '从最新机器更新',
+        machineEmptyHint: '请先在至少一台机器上推送，再更新本地。',
+        closeMsg: '×',
       },
     }
+
     let currentLocale = 'zh'
     function t(key, params) {
       let text = (DICTS[currentLocale] ?? DICTS.zh)[key] ?? DICTS.en[key] ?? key
       if (params !== undefined) for (const [k, v] of Object.entries(params)) text = text.replaceAll(`{${k}}`, String(v))
       return text
     }
+    function stageLabel(stage) {
+      const map = currentLocale === 'en' ? STAGE_EN : STAGE_ZH
+      return map[stage] || stage || ''
+    }
 
-    // ---------- inline styles ----------
     const S = {
-      section: { maxWidth: 620, padding: '4px 0 32px', color: 'var(--dsw-alias-label-primary)', fontSize: 13 },
-      intro: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: '18px', margin: '0 0 16px' },
-      block: { border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 10, padding: '14px 16px', marginBottom: 14, background: 'var(--dsw-alias-bg-layer-1)' },
+      section: { maxWidth: 640, padding: '4px 0 28px', color: 'var(--dsw-alias-label-primary)', fontSize: 13 },
+      intro: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: '18px', margin: '0 0 14px' },
+      block: { border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 10, padding: '14px 16px', marginBottom: 12, background: 'var(--dsw-alias-bg-layer-1)' },
       blockTitle: { fontSize: 13, fontWeight: 600, marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8 },
       acct: { display: 'flex', alignItems: 'center', gap: 10 },
       avatar: { width: 28, height: 28, borderRadius: '50%', flex: 'none' },
@@ -172,12 +214,13 @@ window.__ModuleLoader__.load({
         border: primary ? '1px solid var(--dsw-alias-brand-primary)' : '1px solid var(--dsw-alias-border-l2)',
         background: primary ? 'var(--dsw-alias-brand-primary)' : 'transparent',
         color: primary ? '#ffffff' : 'var(--dsw-alias-label-primary)',
-        borderRadius: 7, padding: '6px 14px', fontSize: 12, cursor: disabled ? 'default' : 'pointer',
-        opacity: disabled ? 0.5 : 1, whiteSpace: 'nowrap', flex: 'none', lineHeight: '18px', height: 'auto',
+        borderRadius: 7, padding: '7px 12px', fontSize: 12, cursor: disabled ? 'default' : 'pointer',
+        opacity: disabled ? 0.5 : 1, whiteSpace: 'nowrap', flex: '0 1 auto', lineHeight: '18px', height: 'auto',
+        maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis',
       }),
       btnRow: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' },
       progress: { height: 4, borderRadius: 2, background: 'var(--dsw-alias-bg-layer-2)', overflow: 'hidden', margin: '10px 0 4px' },
-      progressFill: (p) => ({ display: 'block', height: '100%', width: `${p}%`, background: 'var(--dsw-alias-brand-primary)', transition: 'width .25s ease' }),
+      progressFill: (p) => ({ display: 'block', height: '100%', width: `${Math.max(0, Math.min(100, p))}%`, background: 'var(--dsw-alias-brand-primary)', transition: 'width .25s ease' }),
       items: { display: 'flex', flexDirection: 'column' },
       item: { display: 'flex', alignItems: 'center', gap: 10, padding: '7px 2px', borderBottom: '1px solid var(--dsw-alias-border-l1)', cursor: 'pointer' },
       itemLast: { borderBottom: 'none' },
@@ -185,9 +228,17 @@ window.__ModuleLoader__.load({
       itemLabel: { flex: 1, minWidth: 0, fontSize: 12 },
       itemSize: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', flex: 'none' },
       badge: { fontSize: 10, padding: '1px 6px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-l2)', color: 'var(--dsw-alias-label-secondary)', marginLeft: 6 },
+      caution: { fontSize: 10, padding: '1px 6px', borderRadius: 8, border: '1px solid var(--dsw-alias-state-warning-primary, #c9a227)', color: 'var(--dsw-alias-state-warning-primary, #c9a227)', marginLeft: 6 },
+      msg: (kind) => ({
+        fontSize: 12, marginTop: 10, padding: '8px 10px', borderRadius: 8, display: 'flex', alignItems: 'flex-start', gap: 8,
+        background: kind === 'ok' ? 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent)' : 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent)',
+        color: kind === 'ok' ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-state-error-primary)',
+        border: `1px solid ${kind === 'ok' ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-state-error-primary)'}`,
+      }),
       msgOk: { fontSize: 11, marginTop: 8, color: 'var(--dsw-alias-state-success-primary)' },
       msgErr: { fontSize: 11, marginTop: 8, color: 'var(--dsw-alias-state-error-primary)' },
-      foot: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 12 },
+      warn: { fontSize: 11, marginTop: 8, padding: '6px 8px', borderRadius: 7, color: 'var(--dsw-alias-state-warning-primary, #b8860b)', background: 'color-mix(in srgb, #f1c40f 12%, transparent)' },
+      foot: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary))', marginTop: 8, opacity: 0.75 },
       remote: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' },
       miniBtn: { marginLeft: 'auto', padding: '3px 10px', fontSize: 11 },
       repoDropdown: { position: 'absolute', left: 0, right: 0, top: '100%', zIndex: 20, background: 'var(--dsw-alias-bg-base)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 7, marginTop: 2, maxHeight: 180, overflowY: 'auto', boxShadow: '0 4px 12px rgba(0,0,0,.12)' },
@@ -196,8 +247,10 @@ window.__ModuleLoader__.load({
       historyOp: { fontSize: 11, marginLeft: 8, flex: 'none' },
       historyTag: { fontSize: 11, marginLeft: 8, flex: 'none' },
       diffHead: (color) => ({ fontSize: 11, fontWeight: 600, margin: '8px 0 4px', color }),
-      diffFile: { fontSize: 11, marginLeft: 14, color: 'var(--dsw-alias-label-secondary)' },
-      diffSummary: { fontSize: 12, margin: '4px 0' },
+      diffFile: { fontSize: 11, marginLeft: 14, color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all' },
+      panel: { marginTop: 10, padding: '10px 12px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-base)' },
+      groupTitle: { fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)', margin: '8px 0 4px' },
+      linkBtn: { border: 'none', background: 'transparent', color: 'var(--dsw-alias-brand-primary)', fontSize: 11, cursor: 'pointer', padding: 0 },
     }
 
     function GitHubIcon(size = 16) {
@@ -208,7 +261,6 @@ window.__ModuleLoader__.load({
       return GitHubIcon(typeof size === 'number' ? size : 16)
     }
 
-    // ---------- data ----------
     async function api(op, params = {}) {
       const query = new URLSearchParams({ op, ...Object.fromEntries(Object.entries(params).filter(([, v]) => v !== undefined && v !== '')) })
       const response = await fetch(`api/syncgit?${query}`, { headers: { accept: 'application/json' } })
@@ -218,7 +270,7 @@ window.__ModuleLoader__.load({
     }
     async function post(op, body) {
       const response = await fetch(`api/syncgit?op=${op}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}),
       })
       const payload = await response.json().catch(() => ({ ok: false, message: `HTTP ${response.status}` }))
       if (!payload.ok) throw new Error(payload.message ?? 'request failed')
@@ -232,7 +284,6 @@ window.__ModuleLoader__.load({
       return `${(bytes / 1024 / 1024).toFixed(1)} MB`
     }
 
-    /** Flat diff list renderer: green additions, yellow modifications, red deletions. */
     function renderDiffList(diff) {
       const groups = [
         { title: `${t('diffAdd')} ${diff.additions?.length ?? 0}`, color: 'var(--dsw-alias-state-success-primary)', items: diff.additions ?? [], sign: '+' },
@@ -241,13 +292,25 @@ window.__ModuleLoader__.load({
       ]
       const total = groups.reduce((n, g) => n + g.items.length, 0)
       if (total === 0) return h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 4 } }, t('diffNone'))
-      return h('div', { style: { ...S.items, marginTop: 8 } },
+      return h('div', { style: { ...S.items, marginTop: 8, maxHeight: 220, overflowY: 'auto' } },
         groups.filter((g) => g.items.length > 0).map((g) => h('div', { key: g.title },
           h('div', { style: S.diffHead(g.color) }, g.title),
-          g.items.map((key) => h('div', { key, style: S.diffFile }, `${g.sign} ${key}`)))))
+          g.items.slice(0, 80).map((key) => h('div', { key, style: S.diffFile }, `${g.sign} ${key}`)),
+          g.items.length > 80 && h('div', { style: S.diffFile }, `… +${g.items.length - 80}`))))
     }
 
-    // ---------- section component ----------
+    function MsgBanner({ msg, onClose }) {
+      if (!msg) return null
+      return h('div', { style: S.msg(msg.kind) },
+        h('span', { style: { flex: 1, minWidth: 0, wordBreak: 'break-word' } }, msg.text),
+        h('button', {
+          type: 'button',
+          style: { ...S.linkBtn, color: 'inherit', fontSize: 14, lineHeight: 1, flex: 'none' },
+          onClick: onClose,
+          title: t('dismiss'),
+        }, t('closeMsg')))
+    }
+
     function SyncSection() {
       const [state, setState] = React.useState(undefined)
       const [items, setItems] = React.useState([])
@@ -260,21 +323,31 @@ window.__ModuleLoader__.load({
       const [showToken, setShowToken] = React.useState(false)
       const [previewOpen, setPreviewOpen] = React.useState(false)
       const [diff, setDiff] = React.useState(null)
-      const [confirmOpen, setConfirmOpen] = React.useState(false)
-      const [confirmOp, setConfirmOp] = React.useState(null)
       const [restoreOpen, setRestoreOpen] = React.useState(false)
       const [machines, setMachines] = React.useState([])
       const [machinesLoading, setMachinesLoading] = React.useState(false)
+      const [pendingPull, setPendingPull] = React.useState(null)
       const [lastRestoreSource, setLastRestoreSource] = React.useState(undefined)
       const [updateInfo, setUpdateInfo] = React.useState(undefined)
       const [updateChecking, setUpdateChecking] = React.useState(false)
       const [repoHistoryOpen, setRepoHistoryOpen] = React.useState(false)
+      const [showDiscovered, setShowDiscovered] = React.useState(false)
+      const [lastDiffSummary, setLastDiffSummary] = React.useState(null)
+      const msgTimer = React.useRef(null)
+
+      const flash = React.useCallback((next) => {
+        setMsg(next)
+        if (msgTimer.current) window.clearTimeout(msgTimer.current)
+        if (next?.kind === 'ok') {
+          msgTimer.current = window.setTimeout(() => setMsg(undefined), 5000)
+        }
+      }, [])
 
       const refresh = React.useCallback((withItems = true) => {
         api('state').then((value) => { setState(value); setRepo(value.repoUrl ?? '') }).catch(() => {})
         if (withItems) api('list').then((value) => setItems(value.items ?? [])).catch(() => {})
       }, [])
-      React.useEffect(() => { refresh() }, [refresh])
+      React.useEffect(() => { refresh(); return () => { if (msgTimer.current) window.clearTimeout(msgTimer.current) } }, [refresh])
 
       React.useEffect(() => {
         const timer = window.setInterval(() => {
@@ -284,16 +357,26 @@ window.__ModuleLoader__.load({
               const wasPush = prev.push?.running === true
               const wasPull = prev.pull?.running === true
               const wasUpdate = prev.update?.running === true
-              if (wasPush && value.push.running === false && value.push.stage !== 'error') setMsg({ kind: 'ok', text: t('pushDone') })
-              if (wasPush && value.push.stage === 'error') setMsg({ kind: 'err', text: `${t('failed')}: ${value.push.error ?? ''}` })
-              if (wasPull && value.pull.running === false && value.pull.stage !== 'error') { setMsg({ kind: 'ok', text: t('pullDone') }); refresh(true) }
-              if (wasPull && value.pull.stage === 'error') setMsg({ kind: 'err', text: `${t('failed')}: ${value.pull.error ?? ''}` })
+              if (wasPush && value.push.running === false && value.push.stage !== 'error') {
+                const r = value.push.result
+                if (lastDiffSummary) {
+                  flash({ kind: 'ok', text: t('pushDoneSummary', { a: lastDiffSummary.a, m: lastDiffSummary.m, d: lastDiffSummary.d, n: r?.files ?? lastDiffSummary.n }) })
+                } else {
+                  flash({ kind: 'ok', text: t('pushDone') })
+                }
+              }
+              if (wasPush && value.push.stage === 'error') flash({ kind: 'err', text: `${t('failed')}: ${value.push.error ?? ''}` })
+              if (wasPull && value.pull.running === false && value.pull.stage !== 'error') {
+                flash({ kind: 'ok', text: `${t('pullDone')} · ${t('pullDoneRestart')}` })
+                refresh(true)
+              }
+              if (wasPull && value.pull.stage === 'error') flash({ kind: 'err', text: `${t('failed')}: ${value.pull.error ?? ''}` })
               if (wasUpdate && value.update.running === false) {
                 if (value.update.stage === 'done' && value.update.result?.version) {
-                  setMsg({ kind: 'ok', text: t('updateDone', { v: value.update.result.version }) })
+                  flash({ kind: 'ok', text: t('updateDone', { v: value.update.result.version }) })
                   setBusy('')
                 } else if (value.update.stage === 'error') {
-                  setMsg({ kind: 'err', text: `${t('updateFail')}: ${value.update.error ?? ''}` })
+                  flash({ kind: 'err', text: `${t('updateFail')}: ${value.update.error ?? ''}` })
                   setBusy('')
                 }
                 runUpdateCheck()
@@ -303,7 +386,7 @@ window.__ModuleLoader__.load({
           }).catch(() => {})
         }, 900)
         return () => window.clearInterval(timer)
-      }, [refresh])
+      }, [refresh, flash, lastDiffSummary])
 
       const account = state?.account
       const signedIn = account?.signedIn === true
@@ -311,14 +394,16 @@ window.__ModuleLoader__.load({
       const pull = state?.pull ?? { running: false, percent: 0 }
       const syncing = push.running === true || pull.running === true
       const active = push.running ? push : (pull.running ? pull : undefined)
+      const coreItems = items.filter((i) => i.discovered !== true)
+      const discoveredItems = items.filter((i) => i.discovered === true)
+      const peerHint = state?.peerActivity?.newerPeers > 0
 
-      const startSync = async () => { previewSync() }
       const doSignIn = async () => {
-        setBusy('signin'); setMsg(undefined)
+        setBusy('signin'); flash(undefined)
         try {
           await post('signin', { token: token.trim() })
           setToken(''); setShowToken(false); refresh()
-        } catch (error) { setMsg({ kind: 'err', text: String(error.message ?? error) }) }
+        } catch (error) { flash({ kind: 'err', text: String(error.message ?? error) }) }
         setBusy('')
       }
       const doSignOut = async () => {
@@ -327,8 +412,12 @@ window.__ModuleLoader__.load({
         refresh()
       }
       const saveRepo = async () => {
-        setBusy('repo'); setMsg(undefined)
-        try { await post('settings', { repoUrl: repo.trim() }); refresh(false) } catch (error) { setMsg({ kind: 'err', text: String(error.message ?? error) }) }
+        setBusy('repo')
+        try {
+          await post('settings', { repoUrl: repo.trim() })
+          flash({ kind: 'ok', text: t('repoSaved') })
+          refresh(false)
+        } catch (error) { flash({ kind: 'err', text: String(error.message ?? error) }) }
         setBusy('')
       }
       const toggleItem = async (item) => {
@@ -351,87 +440,100 @@ window.__ModuleLoader__.load({
         setScanning(false)
       }
       const openRestore = async () => {
-        if (!repo.trim()) { setMsg({ kind: 'err', text: t('needRepo') }); return }
-        if (!signedIn) { setMsg({ kind: 'err', text: t('needSignIn') }); return }
-        setMsg(undefined); setMachinesLoading(true); setRestoreOpen(true)
+        if (!repo.trim()) { flash({ kind: 'err', text: t('needRepo') }); return }
+        if (!signedIn) { flash({ kind: 'err', text: t('needSignIn') }); return }
+        flash(undefined); setMachinesLoading(true); setRestoreOpen(true); setPendingPull(null); setPreviewOpen(false)
         try {
-          // machines is a POST-only route on the host; do not use GET api().
           const value = await post('machines', {})
-          setMachines(value.machines ?? [])
+          const list = value.machines ?? []
+          setMachines(list)
+          // Single snapshot → skip picker noise; still require in-card confirm.
+          if (list.length === 1) setPendingPull({ id: list[0].id, name: list[0].name })
         } catch (error) {
           setRestoreOpen(false)
-          setMsg({ kind: 'err', text: String(error.message ?? error) })
+          flash({ kind: 'err', text: String(error.message ?? error) })
         }
         setMachinesLoading(false)
       }
-      const restoreFrom = async (sourceId, sourceName) => {
-        setRestoreOpen(false)
-        const deletionsNote = t('confirmOverwrite')
-        if (!window.confirm(deletionsNote.replace('{n}', '所有已启用'))) return
-        setBusy('pull'); setMsg(undefined)
+      const confirmPull = async () => {
+        if (!pendingPull) return
+        const sourceId = pendingPull.id
+        const sourceName = pendingPull.name
+        setBusy('pull'); flash(undefined); setRestoreOpen(false); setPendingPull(null)
         try {
           await post('pull', { source: sourceId })
           setLastRestoreSource(sourceName ?? sourceId)
         } catch (error) {
-          setMsg({ kind: 'err', text: String(error.message ?? error) })
+          flash({ kind: 'err', text: String(error.message ?? error) })
         }
         setBusy('')
       }
       const runUpdateCheck = async () => {
         setUpdateChecking(true)
         try {
-          // update-check is POST-only on the host (same as machines/diff).
           const value = await post('update-check', {})
           setUpdateInfo(value)
-        } catch (error) { setMsg({ kind: 'err', text: `${t('updateFail')}: ${String(error.message ?? error)}` }) }
+        } catch (error) { flash({ kind: 'err', text: `${t('updateFail')}: ${String(error.message ?? error)}` }) }
         setUpdateChecking(false)
       }
       const runUpdateApply = async () => {
-        setBusy('update'); setMsg(undefined)
+        setBusy('update'); flash(undefined)
         try {
           await post('update-apply', {})
-          // 进度由轮询驱动,完成后提示重启(轮询里读 update 状态)
         } catch (error) {
-          setMsg({ kind: 'err', text: String(error.message ?? error) })
+          flash({ kind: 'err', text: String(error.message ?? error) })
           setBusy('')
         }
       }
       const previewSync = async () => {
-        if (!repo.trim()) { setMsg({ kind: 'err', text: t('needRepo') }); return }
-        if (!signedIn) { setMsg({ kind: 'err', text: t('needSignIn') }); return }
-        setMsg(undefined); setBusy('diff')
+        if (!repo.trim()) { flash({ kind: 'err', text: t('needRepo') }); return }
+        if (!signedIn) { flash({ kind: 'err', text: t('needSignIn') }); return }
+        flash(undefined); setBusy('diff'); setRestoreOpen(false); setPendingPull(null)
         try {
-          // diff is POST-only on the host; GET would return "unknown op".
           const d = await post('diff', {})
           setDiff(d)
           setPreviewOpen(true)
-          setConfirmOp('push')
-        } catch (error) { setMsg({ kind: 'err', text: String(error.message ?? error) }) }
+          setLastDiffSummary({
+            a: d.additions?.length ?? 0,
+            m: d.modifications?.length ?? 0,
+            d: d.deletions?.length ?? 0,
+            n: d.total ?? 0,
+          })
+        } catch (error) { flash({ kind: 'err', text: String(error.message ?? error) }) }
         setBusy('')
       }
-      const confirmSync = async (op) => {
+      const confirmPush = async () => {
         if (!diff) return
-        const deletions = (diff.deletions || []).length
-        if (op === 'pull' && deletions > 0 && !window.confirm(t('confirmOverwrite', { n: deletions }))) return
         setPreviewOpen(false)
-        setConfirmOpen(false)
-        setBusy(op === 'push' ? 'push' : 'pull'); setMsg(undefined)
+        setBusy('push'); flash(undefined)
         try {
-          await post(op, {})
+          await post('push', {})
           setDiff(null)
-          setConfirmOp(null)
           refresh(true)
         } catch (error) {
-          setMsg({ kind: 'err', text: String(error.message ?? error) })
+          flash({ kind: 'err', text: String(error.message ?? error) })
         }
         setBusy('')
       }
 
+      const renderItem = (item, index, list) => h('label', {
+        style: { ...S.item, ...(index === list.length - 1 ? S.itemLast : {}) },
+        key: item.id,
+        title: item.caution ? t('cautionHint') : undefined,
+      },
+        h('input', { style: S.checkbox, type: 'checkbox', checked: item.enabled === true, onChange: () => toggleItem(item) }),
+        h('span', { style: S.itemLabel }, item.label,
+          item.discovered === true && h('span', { style: S.badge }, t('discovered')),
+          item.caution === true && h('span', { style: S.caution }, '!')),
+        h('span', { style: S.itemSize }, fmtSize(item.size)))
+
       return h('div', { style: S.section },
         h('p', { style: S.intro }, t('intro')),
 
+        // Account
         h('div', { style: S.block },
-          h('div', { style: S.blockTitle }, GitHubIcon(15), t('account')),
+          h('div', { style: S.blockTitle }, GitHubIcon(15), t('account'),
+            state?.edition?.label && h('span', { style: { ...S.badge, marginLeft: 'auto' } }, `${t('edition')}: ${state.edition.label}`)),
           signedIn
             ? h('div', { style: S.acct },
                 account.avatarUrl ? h('img', { src: account.avatarUrl, alt: '', style: S.avatar }) : h('span', { style: S.avatar }, GitHubIcon(28)),
@@ -450,68 +552,122 @@ window.__ModuleLoader__.load({
                       h('button', { style: S.btn(true, busy === 'signin' || token.trim().length < 20), onClick: doSignIn },
                         busy === 'signin' ? '…' : t('signIn'))))
                 : h('div', { style: S.btnRow },
-                    h('button', { style: S.btn(true, false), onClick: () => setShowToken(true) }, t('signIn'))))),
+                    h('button', { style: S.btn(true, false), onClick: () => setShowToken(true) }, t('signIn')))),
+          busy === 'signin' && h(MsgBanner, { msg, onClose: () => setMsg(undefined) })),
 
+        // Repo
         h('div', { style: S.block },
-          h('div', { style: { ...S.field, position: 'relative' } },
+          h('div', { style: { ...S.field, position: 'relative', marginBottom: 0 } },
             h('label', { style: S.fieldLabel }, t('repoLabel')),
-            h('input', { style: S.input, type: 'text', value: repo, placeholder: 'https://github.com/user/repo',
-              onChange: (e) => setRepo(e.target.value),
-              onFocus: () => { if ((state?.repoHistory ?? []).length > 0) setRepoHistoryOpen(true) },
-              onBlur: () => { setRepoHistoryOpen(false); if (repo.trim() !== (state?.repoUrl ?? '')) saveRepo() },
-              onKeyDown: (e) => { if (e.key === 'Enter') { setRepoHistoryOpen(false); saveRepo() } } }),
+            h('div', { style: S.btnRow },
+              h('input', { style: { ...S.input, flex: 1, minWidth: 0 }, type: 'text', value: repo, placeholder: 'https://github.com/user/repo',
+                onChange: (e) => setRepo(e.target.value),
+                onFocus: () => { if ((state?.repoHistory ?? []).length > 0) setRepoHistoryOpen(true) },
+                onBlur: () => { window.setTimeout(() => setRepoHistoryOpen(false), 150) },
+                onKeyDown: (e) => { if (e.key === 'Enter') { setRepoHistoryOpen(false); saveRepo() } } }),
+              h('button', { style: S.btn(false, busy === 'repo' || !repo.trim()), disabled: busy === 'repo' || !repo.trim(), onClick: saveRepo }, t('repoSave'))),
             repoHistoryOpen && (state?.repoHistory ?? []).length > 0 && h('div', { style: S.repoDropdown },
               (state.repoHistory).map((url) => h('div', {
                 key: url, style: S.repoDropdownItem,
-                // onMouseDown fires before input blur, so the click lands.
-                onMouseDown: () => { setRepo(url); setRepoHistoryOpen(false); },
+                onMouseDown: () => { setRepo(url); setRepoHistoryOpen(false) },
                 title: url,
               }, url))),
-            state?.remote?.sha !== undefined && h('label', { style: S.fieldLabel }, `${t('lastCommit')}: ${state.remote.sha}`))),
+            state?.remote?.sha !== undefined && h('label', { style: { ...S.fieldLabel, marginTop: 6 } }, `${t('lastCommit')}: ${state.remote.sha}`))),
 
+        // Plugin update (moved up)
+        h('div', { style: S.block },
+          h('div', { style: S.blockTitle }, t('selfUpdate'),
+            h('button', { style: { ...S.btn(false, updateChecking || (state?.update?.running === true)), ...S.miniBtn }, disabled: updateChecking || state?.update?.running === true, onClick: runUpdateCheck },
+              updateChecking ? t('checking') : t('checkUpdate'))),
+          updateInfo && h('div', { style: { fontSize: 11, margin: '4px 0' } },
+            updateInfo.upToDate
+              ? h('span', { style: S.msgOk, marginTop: 0 }, t('upToDate'))
+              : h('span', { style: { color: 'var(--dsw-alias-brand-primary)', fontSize: 11 } }, t('updateAvail', { c: updateInfo.current, l: updateInfo.latest })),
+            h('span', { style: { ...S.remote, marginLeft: 10 } }, `${t('curVer')} v${updateInfo.current}${updateInfo.head ? ` · ${updateInfo.head}` : ''}`)),
+          state?.update?.running === true && h('div', { style: S.remote }, t('updating', { p: state.update.percent })),
+          state?.update?.running === true && h('div', { style: S.progress }, h('i', { style: S.progressFill(state.update.percent) })),
+          updateInfo && !updateInfo.upToDate && h('div', { style: S.btnRow },
+            h('button', { style: S.btn(true, state?.update?.running === true), disabled: state?.update?.running === true, onClick: runUpdateApply }, t('applyUpdate')))),
+
+        // Primary actions + feedback (always near buttons)
         h('div', { style: S.block },
           h('div', { style: S.btnRow },
-            h('button', { style: S.btn(true, syncing || !signedIn || busy === 'diff'), disabled: syncing || !signedIn || busy === 'diff', onClick: () => startSync() }, t('syncNow')),
-            h('button', { style: S.btn(false, syncing || !signedIn || busy === 'pull'), disabled: syncing || busy === 'pull' || !signedIn, onClick: openRestore }, t('restorePick'))),
+            h('button', {
+              style: S.btn(true, syncing || !signedIn || busy === 'diff'),
+              disabled: syncing || !signedIn || busy === 'diff',
+              onClick: previewSync,
+              title: t('syncNow'),
+            }, t('syncNow')),
+            h('button', {
+              style: S.btn(false, syncing || !signedIn || busy === 'pull'),
+              disabled: syncing || busy === 'pull' || !signedIn,
+              onClick: openRestore,
+              title: t('pullLocal'),
+            }, t('pullLocal'))),
+          peerHint && h('div', { style: S.warn }, t('peerHint')),
           active !== undefined && h('div', { style: S.progress }, h('i', { style: S.progressFill(active.percent) })),
           active !== undefined && h('div', { style: S.remote }, (push.running
-            ? t('syncing', { p: push.percent })
+            ? t('syncing', { p: push.percent, s: stageLabel(push.stage) })
             : (lastRestoreSource
-                ? t('restoringFrom', { m: lastRestoreSource, p: pull.percent })
-                : t('restoring', { p: pull.percent })))),
-          busy === 'pull' && !active && h('div', { style: S.remote }, t('restoring', { p: 1 })),
+                ? `${t('restoringFrom', { m: lastRestoreSource, p: pull.percent })} · ${stageLabel(pull.stage)}`
+                : t('restoring', { p: pull.percent, s: stageLabel(pull.stage) })))),
+          busy === 'pull' && !active && h('div', { style: S.remote }, t('restoring', { p: 1, s: stageLabel('start') })),
           busy === 'diff' && h('div', { style: S.remote }, t('scanning')),
           account?.invalid === true && h('div', { style: S.msgErr }, t('tokenExpired')),
-          msg !== undefined && h('div', { style: msg.kind === 'ok' ? S.msgOk : S.msgErr }, msg.text)),
+          h(MsgBanner, { msg, onClose: () => setMsg(undefined) }),
 
+          // Inline machine picker / pull confirm
+          restoreOpen && h('div', { style: S.panel },
+            h('div', { style: { ...S.blockTitle, marginBottom: 6, justifyContent: 'space-between' } }, t('chooseMachine'),
+              h('button', { style: S.btn(false, false), onClick: () => { setRestoreOpen(false); setPendingPull(null) } }, t('cancel'))),
+            machinesLoading
+              ? h('div', { style: S.remote }, t('scanning'))
+              : (machines.length === 0
+                  ? h('div', { style: S.remote }, t('noMachines'))
+                  : h('div', { style: S.items },
+                      machines.map((m, idx) => h('label', {
+                        key: m.id,
+                        style: { ...S.item, ...(idx === machines.length - 1 ? S.itemLast : {}), background: pendingPull?.id === m.id ? 'color-mix(in srgb, var(--dsw-alias-brand-primary) 8%, transparent)' : undefined },
+                        onClick: () => setPendingPull({ id: m.id, name: m.name }),
+                      },
+                        h('span', { style: { ...S.itemLabel, fontWeight: 600 } },
+                          m.id === (state?.machine?.id ?? '') ? `${m.name} (${t('thisMachine')})` : m.name,
+                          idx === 0 && h('span', { style: S.badge }, t('latestMachine'))),
+                        m.platform && h('span', { style: S.itemSize }, m.platform),
+                        m.edition && h('span', { style: S.itemSize }, m.edition),
+                        m.lastPushAt ? h('span', { style: S.itemSize }, new Date(m.lastPushAt).toLocaleString()) : null,
+                        m.items ? h('span', { style: S.itemSize }, `${m.items}`) : null)))),
+            pendingPull && h('div', { style: { marginTop: 10 } },
+              h('div', { style: { fontSize: 12, marginBottom: 8 } }, t('confirmOverwrite', { m: pendingPull.name })),
+              h('div', { style: S.btnRow },
+                h('button', { style: S.btn(true, busy === 'pull'), disabled: busy === 'pull', onClick: confirmPull }, t('confirm')),
+                h('button', { style: S.btn(false, false), onClick: () => setPendingPull(null) }, t('cancel')))),
+            !machinesLoading && machines.length === 0 && h('div', { style: { ...S.remote, marginTop: 6 } }, t('machineEmptyHint'))),
+
+          // Inline push preview + confirm
+          previewOpen && diff && h('div', { style: S.panel },
+            h('div', { style: { ...S.blockTitle, marginBottom: 4 } }, t('confirmPushTitle')),
+            renderDiffList(diff),
+            h('div', { style: { ...S.btnRow, marginTop: 10 } },
+              h('button', { style: S.btn(true, syncing || busy === 'push'), disabled: syncing || busy === 'push', onClick: confirmPush }, t('startPush')),
+              h('button', { style: S.btn(false, false), onClick: () => { setPreviewOpen(false); setDiff(null) } }, t('cancel')))),
+          !previewOpen && !restoreOpen && h('div', { style: { ...S.remote, marginTop: 8 } }, t('diffHint'))),
+
+        // Sync items
         h('div', { style: S.block },
           h('div', { style: S.blockTitle }, t('whatSync'),
             h('button', { style: { ...S.btn(false, scanning), ...S.miniBtn }, disabled: scanning, onClick: rescan },
               scanning ? t('scanning') : t('reloadItems'))),
-          h('div', { style: S.items },
-            items.map((item, index) => h('label', { style: { ...S.item, ...(index === items.length - 1 ? S.itemLast : {}) }, key: item.id },
-              h('input', { style: S.checkbox, type: 'checkbox', checked: item.enabled === true, onChange: () => toggleItem(item) }),
-              h('span', { style: S.itemLabel }, item.label,
-                item.discovered === true && h('span', { style: S.badge }, t('discovered'))),
-              h('span', { style: S.itemSize }, fmtSize(item.size))))),
+          h('div', { style: S.groupTitle }, t('coreItems')),
+          h('div', { style: S.items }, coreItems.map((item, index) => renderItem(item, index, coreItems))),
+          discoveredItems.length > 0 && h('div', { style: { marginTop: 8 } },
+            h('button', { type: 'button', style: S.linkBtn, onClick: () => setShowDiscovered((v) => !v) },
+              showDiscovered ? t('hideDiscovered') : t('showDiscovered', { n: discoveredItems.length })),
+            showDiscovered && h('div', { style: { ...S.items, marginTop: 6 } },
+              discoveredItems.map((item, index) => renderItem(item, index, discoveredItems)))),
           scanMsg !== undefined && h('div', { style: scanMsg.kind === 'ok' ? S.msgOk : S.msgErr }, scanMsg.text)),
 
-        h('div', { style: S.block },
-          h('div', { style: S.blockTitle }, t('diffPreview'),
-            h('button', { style: { ...S.btn(false, syncing || !signedIn || busy === 'diff'), ...S.miniBtn }, disabled: syncing || !signedIn || busy === 'diff', onClick: () => previewSync() }, t('syncNowAll'))),
-          previewOpen && diff && renderDiffList(diff),
-          previewOpen && diff && h('div', { style: { ...S.btnRow, marginTop: 8 } },
-            h('button', {
-              style: S.btn(true, syncing || busy === 'push'),
-              disabled: syncing || busy === 'push',
-              onClick: () => confirmSync(confirmOp || 'push'),
-            }, t('startPush')),
-            h('button', {
-              style: S.btn(false, false),
-              onClick: () => { setPreviewOpen(false); setDiff(null); setConfirmOp(null); setConfirmOpen(false) },
-            }, t('cancel'))),
-          !previewOpen && h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 4 } }, t('diffHint'))),
-
+        // History
         h('div', { style: S.block },
           h('div', { style: S.blockTitle }, t('syncHistory')),
           (state?.history?.length ?? 0) > 0
@@ -522,43 +678,14 @@ window.__ModuleLoader__.load({
                   rec.error
                     ? h('span', { style: { ...S.historyTag, color: 'var(--dsw-alias-state-error-primary)' } }, t('historyStatusErr'))
                     : h('span', { style: { ...S.historyTag, color: 'var(--dsw-alias-state-success-primary)' } }, t('historyStatusOk')),
-                  rec.files !== undefined && h('span', { style: S.remote }, `${rec.files} files`),
+                  rec.files !== undefined && h('span', { style: S.remote }, `${rec.files}`),
                   rec.commit !== undefined && h('span', { style: S.remote }, rec.commit))))
             : h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 4 } }, t('noHistory'))),
 
-        h('div', { style: S.block },
-          h('div', { style: S.blockTitle }, t('selfUpdate'),
-            h('button', { style: { ...S.btn(false, updateChecking || (state?.update?.running === true)), ...S.miniBtn }, disabled: updateChecking || state?.update?.running === true, onClick: runUpdateCheck },
-              updateChecking ? t('checking') : t('checkUpdate'))),
-          updateInfo && h('div', { style: { fontSize: 11, margin: '4px 0' } },
-            updateInfo.upToDate
-              ? h('span', { style: S.msgOk, marginTop: 0 }, t('upToDate'))
-              : h('span', { style: { ...S.msgErr, marginTop: 0, color: 'var(--dsw-alias-brand-primary)' } }, t('updateAvail', { c: updateInfo.current, l: updateInfo.latest })),
-            h('span', { style: S.remote, marginLeft: 10 }, `${t('curVer')} v${updateInfo.current}${updateInfo.head ? ` · ${updateInfo.head}` : ''}`)),
-          state?.update?.running === true && h('div', { style: S.remote },
-            t('updating', { p: state.update.percent })),
-          state?.update?.running === true && h('div', { style: S.progress }, h('i', { style: S.progressFill(state.update.percent) })),
-          updateInfo && !updateInfo.upToDate && h('div', { style: S.btnRow },
-            h('button', { style: S.btn(true, state?.update?.running === true), disabled: state?.update?.running === true, onClick: runUpdateApply }, t('applyUpdate')))),
-
         h('div', { style: S.foot }, t('localRepo')),
-        restoreOpen && h('div', { style: S.block },
-          h('div', { style: { ...S.blockTitle, justifyContent: 'space-between' } }, t('chooseMachine'),
-            h('button', { style: S.btn(false, false), onClick: () => setRestoreOpen(false) }, t('cancel'))),
-          machinesLoading
-            ? h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 6 } }, t('scanning'))
-            : (machines.length === 0
-                ? h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 6 } }, t('noMachines'))
-                : h('div', { style: { ...S.items, marginTop: 6 } },
-                    machines.map((m) => h('label', { key: m.id, style: { ...S.item, cursor: 'pointer' }, onClick: () => restoreFrom(m.id, m.name) },
-                      h('span', { style: { ...S.itemLabel, fontWeight: 600 } }, m.id === (state?.machine?.id ?? '') ? `${m.name} (${t('thisMachine')})` : m.name),
-                      m.platform && h('span', { style: S.itemSize }, m.platform),
-                      m.lastPushAt ? h('span', { style: S.itemSize }, new Date(m.lastPushAt).toLocaleString()) : null,
-                      m.items ? h('span', { style: S.itemSize }, `${m.items} files`) : null))))))
+      )
     }
 
-
-    // ---------- module ----------
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
