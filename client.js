@@ -64,6 +64,17 @@ window.__ModuleLoader__.load({
         localRepo: 'Private repo only · credentials never sync · WeChat: Susuperoo',
         confirmSignOut: 'Sign out of GitHub on this machine?',
         tokenExpired: 'Token expired or revoked — please sign in again.',
+        selfUpdate: 'Plugin update',
+        curVer: 'Installed',
+        latestVer: 'Latest',
+        checkUpdate: 'Check for updates',
+        checking: 'Checking…',
+        upToDate: 'Up to date ✓',
+        updateAvail: 'Update available: {c} → {l}',
+        applyUpdate: 'Update now',
+        updating: 'Updating… {p}%',
+        updateDone: 'Updated to v{v} — reload the plugin (Plugins page toggle) to apply',
+        updateFail: 'Update failed',
         diffHint: 'Click "Sync all" to preview which files will be uploaded/deleted before syncing.',
         diffNone: 'No changes.',
         diffTitle: 'Pending changes',
@@ -118,6 +129,17 @@ window.__ModuleLoader__.load({
         localRepo: '仅私有仓库 · 凭证永不同步 · 微信号:Susuperoo',
         confirmSignOut: '在这台电脑上退出 GitHub 登录?',
         tokenExpired: '令牌已失效或被撤销，请重新登录。',
+        selfUpdate: '插件更新',
+        curVer: '已安装',
+        latestVer: '最新',
+        checkUpdate: '检查更新',
+        checking: '检查中…',
+        upToDate: '已是最新 ✓',
+        updateAvail: '有可用更新：{c} → {l}',
+        applyUpdate: '一键更新',
+        updating: '更新中… {p}%',
+        updateDone: '已更新到 v{v} —— 请在插件页关闭/开启本插件(或重启)生效',
+        updateFail: '更新失败',
         diffHint: '点击「同步全部」先预览将要上传/删除的文件，确认后才会执行同步。',
         diffNone: '无变更，本地与远端一致。',
         diffTitle: '待同步变更',
@@ -242,6 +264,8 @@ window.__ModuleLoader__.load({
       const [machines, setMachines] = React.useState([])
       const [machinesLoading, setMachinesLoading] = React.useState(false)
       const [lastRestoreSource, setLastRestoreSource] = React.useState(undefined)
+      const [updateInfo, setUpdateInfo] = React.useState(undefined)
+      const [updateChecking, setUpdateChecking] = React.useState(false)
 
       const refresh = React.useCallback((withItems = true) => {
         api('state').then((value) => { setState(value); setRepo(value.repoUrl ?? '') }).catch(() => {})
@@ -256,11 +280,22 @@ window.__ModuleLoader__.load({
               if (prev === undefined) return value
               const wasPush = prev.push?.running === true
               const wasPull = prev.pull?.running === true
+              const wasUpdate = prev.update?.running === true
               if (wasPush && value.push.running === false && value.push.stage !== 'error') setMsg({ kind: 'ok', text: t('pushDone') })
               if (wasPush && value.push.stage === 'error') setMsg({ kind: 'err', text: `${t('failed')}: ${value.push.error ?? ''}` })
               if (wasPull && value.pull.running === false && value.pull.stage !== 'error') { setMsg({ kind: 'ok', text: t('pullDone') }); refresh(true) }
               if (wasPull && value.pull.stage === 'error') setMsg({ kind: 'err', text: `${t('failed')}: ${value.pull.error ?? ''}` })
-              return { ...prev, push: value.push, pull: value.pull }
+              if (wasUpdate && value.update.running === false) {
+                if (value.update.stage === 'done' && value.update.result?.version) {
+                  setMsg({ kind: 'ok', text: t('updateDone', { v: value.update.result.version }) })
+                  setBusy('')
+                } else if (value.update.stage === 'error') {
+                  setMsg({ kind: 'err', text: `${t('updateFail')}: ${value.update.error ?? ''}` })
+                  setBusy('')
+                }
+                runUpdateCheck()
+              }
+              return { ...prev, push: value.push, pull: value.pull, update: value.update }
             })
           }).catch(() => {})
         }, 900)
@@ -337,6 +372,24 @@ window.__ModuleLoader__.load({
           setMsg({ kind: 'err', text: String(error.message ?? error) })
         }
         setBusy('')
+      }
+      const runUpdateCheck = async () => {
+        setUpdateChecking(true)
+        try {
+          const value = await api('update-check')
+          setUpdateInfo(value)
+        } catch (error) { setMsg({ kind: 'err', text: `${t('updateFail')}: ${String(error.message ?? error)}` }) }
+        setUpdateChecking(false)
+      }
+      const runUpdateApply = async () => {
+        setBusy('update'); setMsg(undefined)
+        try {
+          await post('update-apply', {})
+          // 进度由轮询驱动,完成后提示重启(轮询里读 update 状态)
+        } catch (error) {
+          setMsg({ kind: 'err', text: String(error.message ?? error) })
+          setBusy('')
+        }
       }
       const previewSync = async (op) => {
         if (!repo.trim()) { setMsg({ kind: 'err', text: t('needRepo') }); return }
@@ -443,6 +496,21 @@ window.__ModuleLoader__.load({
                   rec.files !== undefined && h('span', { style: S.remote }, `${rec.files} files`),
                   rec.commit !== undefined && h('span', { style: S.remote }, rec.commit))))
             : h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 4 } }, t('noHistory'))),
+
+        h('div', { style: S.block },
+          h('div', { style: S.blockTitle }, t('selfUpdate'),
+            h('button', { style: { ...S.btn(false, updateChecking || (state?.update?.running === true)), ...S.miniBtn }, disabled: updateChecking || state?.update?.running === true, onClick: runUpdateCheck },
+              updateChecking ? t('checking') : t('checkUpdate'))),
+          updateInfo && h('div', { style: { fontSize: 11, margin: '4px 0' } },
+            updateInfo.upToDate
+              ? h('span', { style: S.msgOk, marginTop: 0 }, t('upToDate'))
+              : h('span', { style: { ...S.msgErr, marginTop: 0, color: 'var(--dsw-alias-brand-primary)' } }, t('updateAvail', { c: updateInfo.current, l: updateInfo.latest })),
+            h('span', { style: S.remote, marginLeft: 10 }, `${t('curVer')} v${updateInfo.current}${updateInfo.head ? ` · ${updateInfo.head}` : ''}`)),
+          state?.update?.running === true && h('div', { style: S.remote },
+            t('updating', { p: state.update.percent })),
+          state?.update?.running === true && h('div', { style: S.progress }, h('i', { style: S.progressFill(state.update.percent) })),
+          updateInfo && !updateInfo.upToDate && h('div', { style: S.btnRow },
+            h('button', { style: S.btn(true, state?.update?.running === true), disabled: state?.update?.running === true, onClick: runUpdateApply }, t('applyUpdate')))),
 
         h('div', { style: S.foot }, t('localRepo')),
         restoreOpen && h('div', { style: S.block },

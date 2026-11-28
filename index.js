@@ -759,6 +759,103 @@ async function listRemoteMachines(config, token) {
   return [...machines.values()].sort((a, b) => (b.lastPushAt ?? 0) - (a.lastPushAt ?? 0))
 }
 
+// ---------- plugin self-update (source repo → local clone) ----------
+
+const UPDATE_REPO = 'Superarting/Super-DeepSeek-Harness-Git'
+const UPDATE_EXCLUDE = new Set(['.git', 'node_modules', '.DS_Store'])
+
+function localPluginDir() {
+  // Running module lives in the installed clone (link: install), so updating
+  // files here updates the plugin in place.
+  return new URL('.', import.meta.url).pathname.replace(/\/$/, '')
+}
+
+async function localPackageVersion(fs) {
+  try {
+    const pkg = JSON.parse(await fs.promises.readFile(`${localPluginDir()}/package.json`, 'utf8'))
+    return pkg.version ?? '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+}
+
+function compareVersions(a, b) {
+  const pa = String(a).split('.').map(Number)
+  const pb = String(b).split('.').map(Number)
+  for (let i = 0; i < 3; i += 1) {
+    const d = (pa[i] || 0) - (pb[i] || 0)
+    if (d !== 0) return d
+  }
+  return 0
+}
+
+/** Check the source repo for a newer release. Works unauthenticated for
+ * public repos; falls back to the stored token for private ones. */
+async function checkForUpdate(ctx, config) {
+  const { fs } = await nodeModules()
+  const current = await localPackageVersion(fs)
+  const token = await readToken(ctx)
+  const headers = {
+    accept: 'application/vnd.github+json',
+    'user-agent': 'super-deepseek-harness-git',
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  }
+  const meta = await fetch(`${API}/repos/${UPDATE_REPO}/contents/package.json?ref=${BRANCH}`, {
+    headers, signal: AbortSignal.timeout(30_000),
+  })
+  if (!meta.ok) throw new Error(`GitHub API ${meta.status}: cannot read the source repository`)
+  const pkg = JSON.parse(Buffer.from(await meta.arrayBuffer()).toString('utf8'))
+  const latest = pkg.version ?? '0.0.0'
+  const ref = await fetch(`${API}/repos/${UPDATE_REPO}/git/ref/heads/${BRANCH}`, {
+    headers, signal: AbortSignal.timeout(30_000),
+  })
+  const head = ref.ok ? (await ref.json()).object.sha.slice(0, 8) : undefined
+  return { current, latest, upToDate: compareVersions(current, latest) >= 0, head }
+}
+
+/** Apply the update: mirror the source repo tree into the local plugin dir. */
+async function applyUpdate(ctx, config, onStage) {
+  const { fs, path } = await nodeModules()
+  const target = localPluginDir()
+  const token = await readToken(ctx)
+  const headers = {
+    accept: 'application/vnd.github+json',
+    'user-agent': 'super-deepseek-harness-git',
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  }
+  onStage(8, 'tree-read')
+  const ref = await fetch(`${API}/repos/${UPDATE_REPO}/git/ref/heads/${BRANCH}`, { headers, signal: AbortSignal.timeout(30_000) })
+  if (!ref.ok) throw new Error(`GitHub API ${ref.status}: cannot read the source repository`)
+  const head = (await ref.json()).object.sha
+  const commit = await (await fetch(`${API}/repos/${UPDATE_REPO}/git/commits/${head}`, { headers, signal: AbortSignal.timeout(30_000) })).json()
+  const tree = await (await fetch(`${API}/repos/${UPDATE_REPO}/git/trees/${commit.tree.sha}?recursive=1`, { headers, signal: AbortSignal.timeout(30_000) })).json()
+  const blobs = tree.tree.filter((entry) => entry.type === 'blob' && !entry.path.split('/').some((seg) => UPDATE_EXCLUDE.has(seg)))
+  const total = blobs.length
+  let done = 0
+  let updated = 0
+  onStage(15, 'download')
+  for (const entry of blobs) {
+    const dest = path.join(target, entry.path)
+    const raw = await fetch(`${API}/repos/${UPDATE_REPO}/contents/${encodeURI(entry.path)}?ref=${BRANCH}`, {
+      headers: { ...headers, accept: 'application/vnd.github.raw' }, signal: AbortSignal.timeout(60_000),
+    })
+    if (!raw.ok) continue
+    const content = Buffer.from(await raw.arrayBuffer())
+    // Skip unchanged files (same size + same hash).
+    const old = await fs.promises.readFile(dest).catch(() => undefined)
+    if (old === undefined || old.length !== content.length || gitSha1('blob', old) !== gitSha1('blob', content)) {
+      await fs.promises.mkdir(path.dirname(dest), { recursive: true })
+      await fs.promises.writeFile(dest, content)
+      updated += 1
+    }
+    done += 1
+    if (done % 5 === 0 || done === total) onStage(15 + Math.round((done / Math.max(1, total)) * 80), 'download')
+  }
+  onStage(100, 'done')
+  const version = await localPackageVersion(fs)
+  return { ok: true, updated, total, version, restartRequired: updated > 0 }
+}
+
 // ---------- account state ----------
 
 async function accountState(token, fallbackLogin) {
@@ -859,6 +956,22 @@ async function routeRequest(ctx, config, request) {
       const { fs } = await nodeModules()
       return Response.json({ ok: true, backups: await readBackupList(fs) })
     }
+    if (op === 'update-check') {
+      const status = await checkForUpdate(ctx, config)
+      return Response.json({ ok: true, ...status })
+    }
+    if (op === 'update-apply') {
+      if (progress.get('update')?.running === true) return Response.json({ ok: false, message: 'update already running' }, { status: 409 })
+      setProgress('update', { running: true, percent: 1, stage: 'start', error: undefined })
+      const onStage = (percent, stage) => setProgress('update', { percent: Math.max(1, Math.min(99, percent)), stage })
+      try {
+        const result = await applyUpdate(ctx, config, onStage)
+        setProgress('update', { running: false, percent: 100, stage: 'done', result: { ...result, doneAt: Date.now() } })
+      } catch (error) {
+        setProgress('update', { running: false, percent: 100, stage: 'error', error: String(error?.message ?? error), finishedAt: Date.now() })
+      }
+      return Response.json({ ok: true, started: true })
+    }
     if (op === 'machines') {
       const token = await readToken(ctx)
       if (token === undefined) return Response.json({ ok: false, message: 'not signed in' }, { status: 401 })
@@ -910,8 +1023,9 @@ async function routeRequest(ctx, config, request) {
   if (op === 'state') {
     const push = progress.get('push') ?? { running: false, percent: 0 }
     const pull = progress.get('pull') ?? { running: false, percent: 0 }
+    const update = progress.get('update') ?? { running: false, percent: 0 }
     if (url.searchParams.get('light') === '1') {
-      return Response.json({ ok: true, account: { signedIn: Boolean(config.accountLogin) }, repoUrl: config.repoUrl, push, pull })
+      return Response.json({ ok: true, account: { signedIn: Boolean(config.accountLogin) }, repoUrl: config.repoUrl, push, pull, update })
     }
     const token = await readToken(ctx)
     const account = await accountState(token, config.accountLogin)
