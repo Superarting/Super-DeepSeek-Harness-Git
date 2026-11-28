@@ -190,6 +190,8 @@ window.__ModuleLoader__.load({
       foot: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginTop: 12 },
       remote: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' },
       miniBtn: { marginLeft: 'auto', padding: '3px 10px', fontSize: 11 },
+      repoDropdown: { position: 'absolute', left: 0, right: 0, top: '100%', zIndex: 20, background: 'var(--dsw-alias-bg-base)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 7, marginTop: 2, maxHeight: 180, overflowY: 'auto', boxShadow: '0 4px 12px rgba(0,0,0,.12)' },
+      repoDropdownItem: { padding: '7px 10px', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
       historyTime: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', flex: 'none' },
       historyOp: { fontSize: 11, marginLeft: 8, flex: 'none' },
       historyTag: { fontSize: 11, marginLeft: 8, flex: 'none' },
@@ -266,6 +268,7 @@ window.__ModuleLoader__.load({
       const [lastRestoreSource, setLastRestoreSource] = React.useState(undefined)
       const [updateInfo, setUpdateInfo] = React.useState(undefined)
       const [updateChecking, setUpdateChecking] = React.useState(false)
+      const [repoHistoryOpen, setRepoHistoryOpen] = React.useState(false)
 
       const refresh = React.useCallback((withItems = true) => {
         api('state').then((value) => { setState(value); setRepo(value.repoUrl ?? '') }).catch(() => {})
@@ -443,12 +446,20 @@ window.__ModuleLoader__.load({
                     h('button', { style: S.btn(true, false), onClick: () => setShowToken(true) }, t('signIn'))))),
 
         h('div', { style: S.block },
-          h('div', { style: S.field },
+          h('div', { style: { ...S.field, position: 'relative' } },
             h('label', { style: S.fieldLabel }, t('repoLabel')),
             h('input', { style: S.input, type: 'text', value: repo, placeholder: 'https://github.com/user/repo',
               onChange: (e) => setRepo(e.target.value),
-              onBlur: () => { if (repo.trim() !== (state?.repoUrl ?? '')) saveRepo() },
-              onKeyDown: (e) => { if (e.key === 'Enter') saveRepo() } }),
+              onFocus: () => { if ((state?.repoHistory ?? []).length > 0) setRepoHistoryOpen(true) },
+              onBlur: () => { setRepoHistoryOpen(false); if (repo.trim() !== (state?.repoUrl ?? '')) saveRepo() },
+              onKeyDown: (e) => { if (e.key === 'Enter') { setRepoHistoryOpen(false); saveRepo() } } }),
+            repoHistoryOpen && (state?.repoHistory ?? []).length > 0 && h('div', { style: S.repoDropdown },
+              (state.repoHistory).map((url) => h('div', {
+                key: url, style: S.repoDropdownItem,
+                // onMouseDown fires before input blur, so the click lands.
+                onMouseDown: () => { setRepo(url); setRepoHistoryOpen(false); },
+                title: url,
+              }, url))),
             state?.remote?.sha !== undefined && h('label', { style: S.fieldLabel }, `${t('lastCommit')}: ${state.remote.sha}`))),
 
         h('div', { style: S.block },

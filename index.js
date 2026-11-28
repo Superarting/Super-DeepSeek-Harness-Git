@@ -523,8 +523,9 @@ async function runPush(ctx, config, token, onStage) {
   const machine = await machineInfo(fs)
   const prefix = `${MACHINES_PREFIX}/${machine.id}/`
   onStage(3, 'collect')
-  const files = (await collectFiles(fs, path, config)).filter((file) => file.size <= MAX_BLOB_BYTES)
-  const skipped = (await collectFiles(fs, path, config)).length - files.length
+  const allCollected = await collectFiles(fs, path, config)
+  const files = allCollected.filter((file) => file.size <= MAX_BLOB_BYTES)
+  const skipped = allCollected.length - files.length
 
   onStage(8, 'base')
   let baseCommitSha
@@ -558,7 +559,7 @@ async function runPush(ctx, config, token, onStage) {
     if (!localKeys.has(remotePath)) treeEntries.push({ path: remotePath, mode: '100644', type: 'blob', sha: null })
   }
   for (const file of files) {
-    const norm = prefix + sanitizeKey(file.key)
+    const norm = prefix + normalizeKey(file.key)
     let content = await fs.promises.readFile(file.abs)
     // Sanitize machine-specific absolute paths in text files (push direction).
     if (isTextPath(norm, content.length)) {
@@ -655,9 +656,12 @@ async function runPull(ctx, config, token, onStage, sourceId) {
   const full = new Map()
   await readTreeFlat(call, slug, commit.tree.sha, '', full)
   // Map repo paths back to logical keys under the chosen source namespace.
+  // Only the machine-registry meta (machines/<id>/meta.json) is excluded —
+  // item files like .dsh/wb-market/meta.json must still restore.
+  const registryMetaPath = `${srcPrefix}meta.json`
   const remote = new Map()
   for (const [repoPath, sha] of full) {
-    if (repoPath.endsWith('/meta.json')) continue
+    if (repoPath === registryMetaPath) continue
     const logical = srcPrefix ? (repoPath.startsWith(srcPrefix) ? repoPath.slice(srcPrefix.length) : null) : repoPath
     if (logical !== null && logical !== '') remote.set(logical, sha)
   }
@@ -939,6 +943,13 @@ async function routeRequest(ctx, config, request) {
         patch.itemStates = Object.fromEntries(Object.entries(body.itemStates).filter(([, v]) => typeof v === 'boolean'))
       }
       await saveConfig(ctx, patch)
+      // Remember non-empty repo URLs for the address history dropdown.
+      if (patch.repoUrl) {
+        const { fs } = await nodeModules()
+        const mirror = await readMirror(fs)
+        const history = [patch.repoUrl, ...(mirror.repoHistory ?? []).filter((url) => url !== patch.repoUrl)].slice(0, 5)
+        await writeMirror(fs, { repoHistory: history })
+      }
       return Response.json({ ok: true })
     }
     if (op === 'diff') {
@@ -1035,6 +1046,7 @@ async function routeRequest(ctx, config, request) {
     return Response.json({
       ok: true, account, repoUrl: config.repoUrl, push, pull, remote, profile: dshDir().profile,
       history: await readHistory(fs), backups: await readBackupList(fs),
+      repoHistory: (await readMirror(fs)).repoHistory ?? [],
       machine: { id: selfMachine.id, name: selfMachine.name },
     })
   }
