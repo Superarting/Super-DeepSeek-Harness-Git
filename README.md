@@ -82,6 +82,7 @@ ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" \
 
 | 版本 | 说明 |
 |---|---|
+| 1.3.8 | 「重建干净快照」改名为「清空仓快照」;推送/拉取可随时「停止」(AbortController 中断 GitHub 请求) |
 | 1.3.7 | 修复官方版 client.js 括号不匹配导致 `__ModuleLoader__.load` 未注册（插件同步失败） |
 | 1.3.6 | 推送/拉取 8 路并发 + SHA 缓存跳过未改文件 + API 限流重试;推送自动删除本机命名空间多余文件;「重建干净快照」可清理旧版根目录残留;修复机器布局拉取路径 |
 | 1.3.5 | 恢复配置后可选安装插件依赖(勾选 registry/可用 link);失效 link: 提示并从本机清单移除;profile 内 pnpm install(官网/DSH NEXT 运行时);可随时「安装插件依赖…」 |

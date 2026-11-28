@@ -399,33 +399,90 @@ async function writeToken(ctx, token) {
   await credentials.modifyRecord(TOKEN_KEY, async () => ({ kind: 'api-key', key: token }))
 }
 
-// ---------- progress ----------
+// ---------- progress + cancel ----------
 
 const progress = new Map()
+/** @type {Map<string, AbortController>} */
+const abortControllers = new Map()
 
 function setProgress(kind, patch) {
   const current = progress.get(kind) ?? { running: false, percent: 0, stage: '', error: undefined }
   progress.set(kind, { ...current, ...patch })
 }
 
+function makeAbortError(message = '已停止') {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw makeAbortError()
+}
+
+function isAbortError(error) {
+  return error?.name === 'AbortError' || /已停止|aborted|AbortError/i.test(String(error?.message ?? error ?? ''))
+}
+
+function beginJob(kind) {
+  const prev = abortControllers.get(kind)
+  if (prev) prev.abort()
+  const ac = new AbortController()
+  abortControllers.set(kind, ac)
+  return ac
+}
+
+function endJob(kind, ac) {
+  if (abortControllers.get(kind) === ac) abortControllers.delete(kind)
+}
+
+function cancelJob(kind) {
+  const ac = abortControllers.get(kind)
+  if (ac) ac.abort()
+  const cur = progress.get(kind)
+  if (cur?.running === true) {
+    setProgress(kind, {
+      running: false,
+      percent: cur.percent ?? 0,
+      stage: 'cancelled',
+      error: '已停止',
+      finishedAt: Date.now(),
+      result: undefined,
+    })
+  }
+  return Boolean(ac) || cur?.running === true
+}
+
 // ---------- GitHub REST client ----------
 
-function gh(token) {
+function gh(token, outerSignal) {
   /** call('path', { method, body }) — JSON in/out; raw=true returns an ArrayBuffer. */
-  async function call(path, { method = 'GET', body, raw = false, label = path, retries = 4 } = {}) {
+  async function call(path, { method = 'GET', body, raw = false, label = path, retries = 4, signal } = {}) {
     let attempt = 0
     for (;;) {
-      const response = await fetch(`${API}${path}`, {
-        method,
-        headers: {
-          authorization: `Bearer ${token}`,
-          accept: 'application/vnd.github+json',
-          'user-agent': 'super-deepseek-harness-git',
-          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-        },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(90_000),
-      })
+      throwIfAborted(outerSignal)
+      throwIfAborted(signal)
+      const signals = [AbortSignal.timeout(90_000)]
+      if (outerSignal) signals.push(outerSignal)
+      if (signal) signals.push(signal)
+      const combined = typeof AbortSignal.any === 'function' ? AbortSignal.any(signals) : (outerSignal || signal || signals[0])
+      let response
+      try {
+        response = await fetch(`${API}${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: 'application/vnd.github+json',
+            'user-agent': 'super-deepseek-harness-git',
+            ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+          signal: combined,
+        })
+      } catch (error) {
+        if (isAbortError(error) || outerSignal?.aborted || signal?.aborted) throw makeAbortError()
+        throw error
+      }
       if (response.ok) {
         if (response.status === 204) return undefined
         if (raw) return response.arrayBuffer()
@@ -439,7 +496,14 @@ function gh(token) {
         attempt += 1
         const ra = Number(response.headers.get('retry-after'))
         const waitMs = Number.isFinite(ra) && ra > 0 ? ra * 1000 : Math.min(16_000, 500 * (2 ** attempt))
-        await new Promise((r) => setTimeout(r, waitMs))
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, waitMs)
+          const onAbort = () => { clearTimeout(timer); reject(makeAbortError()) }
+          if (outerSignal) {
+            if (outerSignal.aborted) return onAbort()
+            outerSignal.addEventListener('abort', onAbort, { once: true })
+          }
+        })
         continue
       }
       const hint = (response.status === 404 || response.status === 403)
@@ -452,12 +516,13 @@ function gh(token) {
 }
 
 /** Run async work over items with a fixed concurrency pool. */
-async function mapPool(items, limit, worker) {
+async function mapPool(items, limit, worker, signal) {
   if (items.length === 0) return []
   const results = new Array(items.length)
   let next = 0
   async function workerLoop() {
     for (;;) {
+      throwIfAborted(signal)
       const idx = next
       next += 1
       if (idx >= items.length) return
@@ -602,7 +667,7 @@ async function runDiff(ctx, config) {
 // ---------- push via REST ----------
 
 /**
- * @param {{ purgeLegacy?: boolean, forceAll?: boolean }} [opts]
+ * @param {{ purgeLegacy?: boolean, forceAll?: boolean, signal?: AbortSignal }} [opts]
  * - purgeLegacy: also delete repo-root files outside machines/ (old v1.2 layout junk)
  * - forceAll: ignore local sha cache and re-upload every file under this machine
  */
@@ -610,10 +675,12 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
   const { fs, path, os } = await nodeModules()
   const purgeLegacy = opts.purgeLegacy === true
   const forceAll = opts.forceAll === true
+  const signal = opts.signal
+  throwIfAborted(signal)
   await writeBackup(fs, { op: 'push', configSnapshot: { repoUrl: config.repoUrl, accountLogin: config.accountLogin } })
   const slug = repoSlug(config.repoUrl)
   if (slug === undefined) throw new Error('invalid repository URL')
-  const call = gh(token)
+  const call = gh(token, signal)
   const machine = await machineInfo(fs)
   const prefix = `${MACHINES_PREFIX}/${machine.id}/`
   const metaPath = `${prefix}meta.json`
@@ -671,6 +738,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
   const total = files.length
 
   const transferResults = await mapPool(files, TRANSFER_CONCURRENCY, async (file) => {
+    throwIfAborted(signal)
     const norm = prefix + normalizeKey(file.key)
     const stat = await fs.promises.stat(file.abs).catch(() => undefined)
     const cacheKey = stat ? `${file.abs}|${stat.size}|${Math.floor(stat.mtimeMs)}` : file.abs
@@ -713,7 +781,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
       cacheKey,
       sha,
     }
-  })
+  }, signal)
 
   let uploaded = 0
   let unchanged = 0
@@ -751,6 +819,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     }
   }
 
+  throwIfAborted(signal)
   if (treeEntries.length === 0) {
     onStage(100, 'done')
     return {
@@ -767,6 +836,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     : { tree: treeEntries.filter((entry) => entry.sha !== null) }
   const tree = await call(`/repos/${slug}/git/trees`, { method: 'POST', body: treeBody, label: 'create tree' })
 
+  throwIfAborted(signal)
   onStage(86, 'commit')
   const flags = [purgeLegacy ? 'purge-legacy' : '', forceAll ? 'rebuild' : ''].filter(Boolean).join(',')
   const message = `sync[${machine.name}] ${flags ? `(${flags}) ` : ''}from DeepSeek Harness (${new Date().toISOString()})`
@@ -774,6 +844,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     ? await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha, parents: [baseCommitSha] }, label: 'create commit' })
     : await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha }, label: 'create commit' })
 
+  throwIfAborted(signal)
   onStage(94, 'ref')
   if (baseCommitSha !== undefined) {
     await call(`/repos/${slug}/git/refs/heads/${BRANCH}`, { method: 'PATCH', body: { sha: commit.sha }, label: 'update ref' })
@@ -815,12 +886,13 @@ function legacyAltKey(normKey) {
   return undefined
 }
 
-async function runPull(ctx, config, token, onStage, sourceId) {
+async function runPull(ctx, config, token, onStage, sourceId, signal) {
   const { fs, path } = await nodeModules()
+  throwIfAborted(signal)
   await writeBackup(fs, { op: 'pull', configSnapshot: { repoUrl: config.repoUrl, accountLogin: config.accountLogin } })
   const slug = repoSlug(config.repoUrl)
   if (slug === undefined) throw new Error('invalid repository URL')
-  const call = gh(token)
+  const call = gh(token, signal)
   const { enabled } = await effectiveItems(config)
   // Source namespace: a machine id (machines/<id>/…) or 'legacy' for the
   // pre-v1.3 root layout (profile/… at repo root).
@@ -863,6 +935,7 @@ async function runPull(ctx, config, token, onStage, sourceId) {
   let done = 0
   onStage(15, 'blobs')
   const pullResults = await mapPool(list, TRANSFER_CONCURRENCY, async (key) => {
+    throwIfAborted(signal)
     let target
     let sub = ''
     for (const { entry, norm } of wanted) {
@@ -879,13 +952,21 @@ async function runPull(ctx, config, token, onStage, sourceId) {
       done += 1
       return undefined
     }
-    // Prefer git blob API via raw contents; retryable through fetch with timeout.
     const blobPath = srcPrefix ? `${srcPrefix}${key}` : key
     const encoded = blobPath.split('/').map(encodeURIComponent).join('/')
-    const raw = await fetch(`${API}/repos/${slug}/contents/${encoded}?ref=${BRANCH}`, {
-      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github.raw', 'user-agent': 'super-deepseek-harness-git' },
-      signal: AbortSignal.timeout(90_000),
-    })
+    const signals = [AbortSignal.timeout(90_000)]
+    if (signal) signals.push(signal)
+    const combined = typeof AbortSignal.any === 'function' ? AbortSignal.any(signals) : (signal || signals[0])
+    let raw
+    try {
+      raw = await fetch(`${API}/repos/${slug}/contents/${encoded}?ref=${BRANCH}`, {
+        headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github.raw', 'user-agent': 'super-deepseek-harness-git' },
+        signal: combined,
+      })
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) throw makeAbortError()
+      throw error
+    }
     if (!raw.ok) {
       done += 1
       return undefined
@@ -899,7 +980,7 @@ async function runPull(ctx, config, token, onStage, sourceId) {
     done += 1
     if (done % 10 === 0 || done === total) onStage(15 + Math.round((done / Math.max(1, total)) * 80), 'blobs')
     return key
-  })
+  }, signal)
   const actions = pullResults.filter(Boolean)
   onStage(100, 'done')
   const profileRestored = actions.some((key) => key === 'profile/package.json' || key.startsWith('profile/'))
@@ -1390,6 +1471,11 @@ async function routeRequest(ctx, config, request) {
       }
       return Response.json({ ok: true, started: true })
     }
+    if (op === 'cancel') {
+      const kinds = body.kind ? [String(body.kind)] : ['push', 'pull', 'deps', 'update']
+      const stopped = kinds.filter((k) => cancelJob(k))
+      return Response.json({ ok: true, stopped })
+    }
     if (op === 'push' || op === 'pull') {
       const kind = op
       if (progress.get(kind)?.running === true) return Response.json({ ok: false, message: 'another sync is running' }, { status: 409 })
@@ -1398,36 +1484,59 @@ async function routeRequest(ctx, config, request) {
       if (!config.repoUrl) return Response.json({ ok: false, message: 'repository not configured' }, { status: 400 })
       const sourceId = kind === 'pull' ? String(body.source ?? 'legacy').trim() : undefined
       if (kind === 'pull' && !sourceId) return Response.json({ ok: false, message: 'source machine not selected' }, { status: 400 })
+      const ac = beginJob(kind)
       setProgress(kind, { running: true, percent: 1, stage: 'start', error: undefined, result: undefined })
-      const onStage = (percent, stage) => setProgress(kind, { percent: Math.max(1, Math.min(99, percent)), stage })
-      const { fs } = await nodeModules()
-      try {
-        const result = kind === 'push'
-          ? await runPush(ctx, config, token, onStage, {
-              purgeLegacy: body.purgeLegacy === true,
-              forceAll: body.forceAll === true,
-            })
-          : await runPull(ctx, config, token, onStage, sourceId)
-        const summary = {
-          kind,
-          files: result.files ?? (result.actions?.length ?? 0),
-          skipped: result.skipped ?? 0,
-          uploaded: result.uploaded,
-          unchanged: result.unchanged,
-          deleted: result.deleted,
-          purgedLegacy: result.purgedLegacy,
-          commit: result.commit,
-          source: result.source ?? sourceId,
-        }
-        await recordHistory(fs, 'sync', summary)
-        setProgress(kind, {
-          running: false, percent: 100, stage: 'done', error: undefined,
-          result: { ...result, doneAt: Date.now() },
-        })
-      } catch (error) {
-        await recordHistory(fs, 'sync', { kind, error: String(error?.message ?? error) })
-        setProgress(kind, { running: false, percent: 100, stage: 'error', error: String(error?.message ?? error), finishedAt: Date.now(), result: undefined })
+      const onStage = (percent, stage) => {
+        if (ac.signal.aborted) return
+        setProgress(kind, { percent: Math.max(1, Math.min(99, percent)), stage })
       }
+      // Fire-and-forget so cancel can interrupt via a separate request.
+      ;(async () => {
+        const { fs } = await nodeModules()
+        try {
+          const result = kind === 'push'
+            ? await runPush(ctx, config, token, onStage, {
+                purgeLegacy: body.purgeLegacy === true,
+                forceAll: body.forceAll === true,
+                signal: ac.signal,
+              })
+            : await runPull(ctx, config, token, onStage, sourceId, ac.signal)
+          if (ac.signal.aborted) return
+          const summary = {
+            kind,
+            files: result.files ?? (result.actions?.length ?? 0),
+            skipped: result.skipped ?? 0,
+            uploaded: result.uploaded,
+            unchanged: result.unchanged,
+            deleted: result.deleted,
+            purgedLegacy: result.purgedLegacy,
+            commit: result.commit,
+            source: result.source ?? sourceId,
+          }
+          await recordHistory(fs, 'sync', summary)
+          setProgress(kind, {
+            running: false, percent: 100, stage: 'done', error: undefined,
+            result: { ...result, doneAt: Date.now() },
+          })
+        } catch (error) {
+          if (isAbortError(error) || ac.signal.aborted) {
+            setProgress(kind, {
+              running: false,
+              percent: progress.get(kind)?.percent ?? 0,
+              stage: 'cancelled',
+              error: '已停止',
+              finishedAt: Date.now(),
+              result: undefined,
+            })
+            await recordHistory(fs, 'sync', { kind, error: '已停止' }).catch(() => {})
+            return
+          }
+          await recordHistory(fs, 'sync', { kind, error: String(error?.message ?? error) }).catch(() => {})
+          setProgress(kind, { running: false, percent: 100, stage: 'error', error: String(error?.message ?? error), finishedAt: Date.now(), result: undefined })
+        } finally {
+          endJob(kind, ac)
+        }
+      })()
       return Response.json({ ok: true, started: true })
     }
   }

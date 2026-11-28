@@ -16,13 +16,13 @@ window.__ModuleLoader__.load({
       start: '准备中', collect: '收集文件', blobs: '上传/下载文件', 'tree-read': '读取远端树',
       tree: '构建目录树', commit: '创建提交', ref: '更新分支', download: '下载文件',
       deps: '安装依赖', plan: '分析依赖', rewrite: '写入清单', pnpm: 'pnpm install',
-      done: '完成', error: '出错',
+      done: '完成', error: '出错', cancelled: '已停止',
     }
     const STAGE_EN = {
       start: 'Preparing', collect: 'Collecting', blobs: 'Transferring', 'tree-read': 'Reading remote',
       tree: 'Building tree', commit: 'Committing', ref: 'Updating ref', download: 'Downloading',
       deps: 'Installing deps', plan: 'Planning', rewrite: 'Rewriting manifest', pnpm: 'pnpm install',
-      done: 'Done', error: 'Error',
+      done: 'Done', error: 'Error', cancelled: 'Stopped',
     }
 
     const DICTS = {
@@ -50,10 +50,12 @@ window.__ModuleLoader__.load({
         restoring: 'Updating local… {p}% · {s}',
         pushDone: 'Pushed to GitHub ✓',
         pushDoneSummary: 'Pushed ✓ · up {u} · same {s} · del {d} · legacy {l}',
-        cleanRebuild: 'Clean rebuild…',
+        cleanRebuild: 'Clear repo snapshot',
         cleanRebuildHint: 'Delete stale remote files for this machine, purge old root leftovers, re-upload checked items.',
-        confirmCleanRebuild: 'Rebuild a clean remote snapshot for THIS machine? Stale files under machines/<you>/ will be removed; optional purge of pre-v1.3 root junk. Other machines\' folders are kept.',
+        confirmCleanRebuild: 'Clear and rebuild remote snapshot for THIS machine? Stale files under machines/<you>/ will be removed; optional purge of pre-v1.3 root junk. Other machines\' folders are kept.',
         purgeLegacyOpt: 'Also purge legacy root files (outside machines/)',
+        stop: 'Stop',
+        stopped: 'Stopped',
         pullDone: 'Local updated — restart DeepSeek Harness / DSH NEXT to apply',
         pullDoneRestart: 'Please restart the app to load restored config',
         failed: 'Failed',
@@ -150,10 +152,12 @@ window.__ModuleLoader__.load({
         restoring: '更新本地… {p}% · {s}',
         pushDone: '已推送到 GitHub ✓',
         pushDoneSummary: '已推送 ✓ · 上传 {u} · 未变 {s} · 清理 {d} · 旧残留 {l}',
-        cleanRebuild: '重建干净快照…',
+        cleanRebuild: '清空仓快照',
         cleanRebuildHint: '删除本机远端多余文件、清理仓库根目录旧版残留，再按勾选项重新上传。',
-        confirmCleanRebuild: '确定重建本机干净远端快照？将删除 machines/<本机>/ 下多余文件，并可清除 machines/ 之外的旧版残留。其他机器的目录会保留。',
+        confirmCleanRebuild: '确定清空并重建本机远端快照？将删除 machines/<本机>/ 下多余文件，并可清除 machines/ 之外的旧版残留。其他机器的目录会保留。',
         purgeLegacyOpt: '同时清理仓库根目录旧版残留（machines/ 以外）',
+        stop: '停止',
+        stopped: '已停止',
         pullDone: '本地已更新 —— 请重启 DeepSeek Harness / DSH NEXT 生效',
         pullDoneRestart: '请重启应用以加载恢复后的配置',
         failed: '失败',
@@ -420,27 +424,33 @@ window.__ModuleLoader__.load({
               const wasPull = prev.pull?.running === true
               const wasUpdate = prev.update?.running === true
               const wasDeps = prev.deps?.running === true
-              if (wasPush && value.push.running === false && value.push.stage !== 'error') {
-                const r = value.push.result
-                flash({
-                  kind: 'ok',
-                  text: t('pushDoneSummary', {
-                    u: r?.uploaded ?? 0,
-                    s: r?.unchanged ?? 0,
-                    d: r?.deleted ?? 0,
-                    l: r?.purgedLegacy ?? 0,
-                  }),
-                })
-              }
-              if (wasPush && value.push.stage === 'error') flash({ kind: 'err', text: `${t('failed')}: ${value.push.error ?? ''}` })
-              if (wasPull && value.pull.running === false && value.pull.stage !== 'error') {
-                flash({ kind: 'ok', text: `${t('pullDone')} · ${t('pullDoneRestart')}` })
-                refresh(true)
-                if (value.pull?.result?.needsDepsInstall || value.pull?.result?.profileRestored) {
-                  openDepsAfter = value.pull?.result?.depsPlan ?? true
+              if (wasPush && value.push.running === false) {
+                if (value.push.stage === 'cancelled') flash({ kind: 'ok', text: t('stopped') })
+                else if (value.push.stage === 'error') flash({ kind: 'err', text: `${t('failed')}: ${value.push.error ?? ''}` })
+                else {
+                  const r = value.push.result
+                  flash({
+                    kind: 'ok',
+                    text: t('pushDoneSummary', {
+                      u: r?.uploaded ?? 0,
+                      s: r?.unchanged ?? 0,
+                      d: r?.deleted ?? 0,
+                      l: r?.purgedLegacy ?? 0,
+                    }),
+                  })
                 }
               }
-              if (wasPull && value.pull.stage === 'error') flash({ kind: 'err', text: `${t('failed')}: ${value.pull.error ?? ''}` })
+              if (wasPull && value.pull.running === false) {
+                if (value.pull.stage === 'cancelled') flash({ kind: 'ok', text: t('stopped') })
+                else if (value.pull.stage === 'error') flash({ kind: 'err', text: `${t('failed')}: ${value.pull.error ?? ''}` })
+                else {
+                  flash({ kind: 'ok', text: `${t('pullDone')} · ${t('pullDoneRestart')}` })
+                  refresh(true)
+                  if (value.pull?.result?.needsDepsInstall || value.pull?.result?.profileRestored) {
+                    openDepsAfter = value.pull?.result?.depsPlan ?? true
+                  }
+                }
+              }
               if (wasDeps && value.deps?.running === false) {
                 if (value.deps.stage === 'done') {
                   flash({ kind: 'ok', text: t('depsDone') })
@@ -628,6 +638,17 @@ window.__ModuleLoader__.load({
         const purgeLegacy = window.confirm(t('purgeLegacyOpt'))
         await confirmPush({ forceAll: true, purgeLegacy })
       }
+      const stopSync = async () => {
+        const kind = push.running ? 'push' : (pull.running ? 'pull' : (depsProg.running ? 'deps' : undefined))
+        try {
+          await post('cancel', kind ? { kind } : {})
+          flash({ kind: 'ok', text: t('stopped') })
+          setBusy('')
+          refresh(false)
+        } catch (error) {
+          flash({ kind: 'err', text: String(error.message ?? error) })
+        }
+      }
 
       const renderItem = (item, index, list) => h('label', {
         style: { ...S.item, ...(index === list.length - 1 ? S.itemLast : {}) },
@@ -716,7 +737,12 @@ window.__ModuleLoader__.load({
               disabled: syncing || busy === 'pull' || !signedIn,
               onClick: openRestore,
               title: t('pullLocal'),
-            }, t('pullLocal'))),
+            }, t('pullLocal')),
+            (push.running || pull.running) && h('button', {
+              style: S.btn(false, false),
+              onClick: stopSync,
+              title: t('stop'),
+            }, t('stop'))),
           peerHint && h('div', { style: S.warn }, t('peerHint')),
           active !== undefined && h('div', { style: S.progress }, h('i', { style: S.progressFill(active.percent) })),
           active !== undefined && h('div', { style: S.remote }, (push.running
