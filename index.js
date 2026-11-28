@@ -33,6 +33,9 @@ const BACKUP_MAX = 20
 const API = 'https://api.github.com'
 const MAX_BLOB_BYTES = 80 * 1024 * 1024
 const DISCOVER_MAX = 40
+/** Concurrent GitHub blob upload/download workers (keeps API usable without hammering). */
+const TRANSFER_CONCURRENCY = 8
+const SHA_CACHE_FILE = `${NS}/sha-cache.json`
 
 export const Config = Schema.object({
   repoUrl: Schema.string().default(''),
@@ -409,32 +412,79 @@ function setProgress(kind, patch) {
 
 function gh(token) {
   /** call('path', { method, body }) — JSON in/out; raw=true returns an ArrayBuffer. */
-  async function call(path, { method = 'GET', body, raw = false, label = path } = {}) {
-    const response = await fetch(`${API}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: 'application/vnd.github+json',
-        'user-agent': 'super-deepseek-harness-git',
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(60_000),
-    })
-    if (!response.ok) {
+  async function call(path, { method = 'GET', body, raw = false, label = path, retries = 4 } = {}) {
+    let attempt = 0
+    for (;;) {
+      const response = await fetch(`${API}${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/vnd.github+json',
+          'user-agent': 'super-deepseek-harness-git',
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(90_000),
+      })
+      if (response.ok) {
+        if (response.status === 204) return undefined
+        if (raw) return response.arrayBuffer()
+        const type = response.headers.get('content-type') ?? ''
+        if (type.includes('json')) return response.json()
+        return response.arrayBuffer()
+      }
       const text = await response.text().catch(() => '')
+      const retryable = response.status === 403 || response.status === 429 || response.status >= 500
+      if (retryable && attempt < retries) {
+        attempt += 1
+        const ra = Number(response.headers.get('retry-after'))
+        const waitMs = Number.isFinite(ra) && ra > 0 ? ra * 1000 : Math.min(16_000, 500 * (2 ** attempt))
+        await new Promise((r) => setTimeout(r, waitMs))
+        continue
+      }
       const hint = (response.status === 404 || response.status === 403)
-        ? '(请检查令牌:Repository access 已选此仓库,且 Contents 为 Read and write)'
+        ? '(请检查令牌:Repository access 已选此仓库,且 Contents 为 Read and write；若频繁 403 可能触发了 API 限流)'
         : ''
       throw new Error(`GitHub API ${response.status} @ ${label}: ${text.slice(0, 160)} ${hint}`)
     }
-    if (response.status === 204) return undefined
-    if (raw) return response.arrayBuffer()
-    const type = response.headers.get('content-type') ?? ''
-    if (type.includes('json')) return response.json()
-    return response.arrayBuffer()
   }
   return call
+}
+
+/** Run async work over items with a fixed concurrency pool. */
+async function mapPool(items, limit, worker) {
+  if (items.length === 0) return []
+  const results = new Array(items.length)
+  let next = 0
+  async function workerLoop() {
+    for (;;) {
+      const idx = next
+      next += 1
+      if (idx >= items.length) return
+      results[idx] = await worker(items[idx], idx)
+    }
+  }
+  const n = Math.min(Math.max(1, limit), items.length)
+  await Promise.all(Array.from({ length: n }, () => workerLoop()))
+  return results
+}
+
+async function loadShaCache(fs) {
+  try {
+    const raw = await fs.promises.readFile(`${dshDir().dir}/${SHA_CACHE_FILE}`, 'utf8')
+    const parsed = JSON.parse(raw)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+async function saveShaCache(fs, cache) {
+  await fs.promises.mkdir(`${dshDir().dir}/${NS}`, { recursive: true })
+  // Cap cache size to avoid unbounded growth.
+  const entries = Object.entries(cache)
+  const trimmed = entries.length > 20_000 ? Object.fromEntries(entries.slice(-20_000)) : cache
+  await fs.promises.writeFile(`${dshDir().dir}/${SHA_CACHE_FILE}`, JSON.stringify(trimmed))
 }
 
 function gitSha1(kind, content) {
@@ -551,14 +601,22 @@ async function runDiff(ctx, config) {
 
 // ---------- push via REST ----------
 
-async function runPush(ctx, config, token, onStage) {
+/**
+ * @param {{ purgeLegacy?: boolean, forceAll?: boolean }} [opts]
+ * - purgeLegacy: also delete repo-root files outside machines/ (old v1.2 layout junk)
+ * - forceAll: ignore local sha cache and re-upload every file under this machine
+ */
+async function runPush(ctx, config, token, onStage, opts = {}) {
   const { fs, path, os } = await nodeModules()
+  const purgeLegacy = opts.purgeLegacy === true
+  const forceAll = opts.forceAll === true
   await writeBackup(fs, { op: 'push', configSnapshot: { repoUrl: config.repoUrl, accountLogin: config.accountLogin } })
   const slug = repoSlug(config.repoUrl)
   if (slug === undefined) throw new Error('invalid repository URL')
   const call = gh(token)
   const machine = await machineInfo(fs)
   const prefix = `${MACHINES_PREFIX}/${machine.id}/`
+  const metaPath = `${prefix}meta.json`
   onStage(3, 'collect')
   const allCollected = await collectFiles(fs, path, config)
   const files = allCollected.filter((file) => file.size <= MAX_BLOB_BYTES)
@@ -577,7 +635,6 @@ async function runPush(ctx, config, token, onStage) {
     baseTreeSha = undefined
   }
 
-  // Build flat { path → sha } of the existing tree when there is one.
   const existing = new Map()
   if (baseTreeSha !== undefined) {
     onStage(14, 'tree-read')
@@ -586,34 +643,90 @@ async function runPush(ctx, config, token, onStage) {
 
   onStage(20, 'blobs')
   const treeEntries = []
-  const total = files.length
-  let done = 0
-  // Delete stale entries **within this machine's namespace only** — other
-  // machines' snapshots are never touched by this push.
   const localKeys = new Set(files.map((file) => prefix + normalizeKey(file.key)))
+  localKeys.add(metaPath)
+
+  let deleted = 0
+  // 1) Drop stale files under THIS machine namespace (unchecked items / removed skills, etc.)
   for (const [remotePath] of existing) {
     if (!remotePath.startsWith(prefix)) continue
-    if (!localKeys.has(remotePath)) treeEntries.push({ path: remotePath, mode: '100644', type: 'blob', sha: null })
+    if (!localKeys.has(remotePath)) {
+      treeEntries.push({ path: remotePath, mode: '100644', type: 'blob', sha: null })
+      deleted += 1
+    }
   }
-  for (const file of files) {
+  // 2) Optional: purge pre-v1.3 root layout leftovers (anything not under machines/)
+  let purgedLegacy = 0
+  if (purgeLegacy) {
+    for (const [remotePath] of existing) {
+      if (remotePath.startsWith(`${MACHINES_PREFIX}/`)) continue
+      treeEntries.push({ path: remotePath, mode: '100644', type: 'blob', sha: null })
+      purgedLegacy += 1
+    }
+  }
+
+  const shaCache = forceAll ? {} : await loadShaCache(fs)
+  const nextCache = { ...shaCache }
+  let done = 0
+  const total = files.length
+
+  const transferResults = await mapPool(files, TRANSFER_CONCURRENCY, async (file) => {
     const norm = prefix + normalizeKey(file.key)
-    let content = await fs.promises.readFile(file.abs)
-    // Sanitize machine-specific absolute paths in text files (push direction).
+    const stat = await fs.promises.stat(file.abs).catch(() => undefined)
+    const cacheKey = stat ? `${file.abs}|${stat.size}|${Math.floor(stat.mtimeMs)}` : file.abs
+    let sha = (!forceAll && shaCache[cacheKey]) || undefined
+    let content
+
+    const finishProgress = () => {
+      done += 1
+      if (done % 10 === 0 || done === total) onStage(20 + Math.round((done / Math.max(1, total)) * 45), 'blobs')
+    }
+
+    if (sha && existing.get(norm) === sha && !forceAll) {
+      finishProgress()
+      return { unchanged: 1, uploaded: 0, entry: undefined, cacheKey, sha }
+    }
+
+    content = await fs.promises.readFile(file.abs)
     if (isTextPath(norm, content.length)) {
       const text = content.toString('utf8')
       const sanitized = sanitizeText(text)
       if (sanitized !== text) content = Buffer.from(sanitized, 'utf8')
     }
-    const sha = gitSha1('blob', content)
-    if (existing.get(norm) !== sha) {
-      await call(`/repos/${slug}/git/blobs`, { method: 'POST', body: { content: content.toString('base64'), encoding: 'base64' }, label: 'create blob' })
-      treeEntries.push({ path: norm, mode: '100644', type: 'blob', sha })
+    sha = gitSha1('blob', content)
+
+    if (existing.get(norm) === sha && !forceAll) {
+      finishProgress()
+      return { unchanged: 1, uploaded: 0, entry: undefined, cacheKey, sha }
     }
-    done += 1
-    if (done % 25 === 0 || done === total) onStage(20 + Math.round((done / Math.max(1, total)) * 45), 'blobs')
+
+    await call(`/repos/${slug}/git/blobs`, {
+      method: 'POST',
+      body: { content: content.toString('base64'), encoding: 'base64' },
+      label: 'create blob',
+    })
+    finishProgress()
+    return {
+      unchanged: 0,
+      uploaded: 1,
+      entry: { path: norm, mode: '100644', type: 'blob', sha },
+      cacheKey,
+      sha,
+    }
+  })
+
+  let uploaded = 0
+  let unchanged = 0
+  for (const row of transferResults) {
+    if (!row) continue
+    uploaded += row.uploaded
+    unchanged += row.unchanged
+    if (row.cacheKey && row.sha) nextCache[row.cacheKey] = row.sha
+    if (row.entry) treeEntries.push(row.entry)
   }
 
-  // meta.json: machine registry entry for the restore picker.
+  await saveShaCache(fs, nextCache).catch(() => {})
+
   const edition = await detectEdition()
   const pluginVersion = await localPackageVersion(fs).catch(() => '0.0.0')
   const meta = {
@@ -631,18 +744,32 @@ async function runPush(ctx, config, token, onStage) {
   {
     const content = Buffer.from(JSON.stringify(meta, null, 2), 'utf8')
     const sha = gitSha1('blob', content)
-    const metaPath = `${MACHINES_PREFIX}/${machine.id}/meta.json`
-    if (existing.get(metaPath) !== sha) {
+    if (existing.get(metaPath) !== sha || forceAll) {
       await call(`/repos/${slug}/git/blobs`, { method: 'POST', body: { content: content.toString('base64'), encoding: 'base64' }, label: 'meta blob' })
       treeEntries.push({ path: metaPath, mode: '100644', type: 'blob', sha })
+      uploaded += 1
+    }
+  }
+
+  if (treeEntries.length === 0) {
+    onStage(100, 'done')
+    return {
+      ok: true, commit: baseCommitSha ? String(baseCommitSha).slice(0, 8) : undefined,
+      files: files.length, skipped, uploaded: 0, unchanged, deleted: 0, purgedLegacy: 0,
+      machine: machine.name, noop: true,
     }
   }
 
   onStage(72, 'tree')
-  const tree = await call(`/repos/${slug}/git/trees`, { method: 'POST', body: { base_tree: baseTreeSha, tree: treeEntries }, label: 'create tree' })
+  // base_tree + sha:null entries deletes stale/legacy paths; new/changed blobs are added.
+  const treeBody = baseTreeSha !== undefined
+    ? { base_tree: baseTreeSha, tree: treeEntries }
+    : { tree: treeEntries.filter((entry) => entry.sha !== null) }
+  const tree = await call(`/repos/${slug}/git/trees`, { method: 'POST', body: treeBody, label: 'create tree' })
 
   onStage(86, 'commit')
-  const message = `sync[${machine.name}] from DeepSeek Harness (${new Date().toISOString()})`
+  const flags = [purgeLegacy ? 'purge-legacy' : '', forceAll ? 'rebuild' : ''].filter(Boolean).join(',')
+  const message = `sync[${machine.name}] ${flags ? `(${flags}) ` : ''}from DeepSeek Harness (${new Date().toISOString()})`
   const commit = baseCommitSha !== undefined
     ? await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha, parents: [baseCommitSha] }, label: 'create commit' })
     : await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha }, label: 'create commit' })
@@ -654,7 +781,17 @@ async function runPush(ctx, config, token, onStage) {
     await call(`/repos/${slug}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${BRANCH}`, sha: commit.sha }, label: 'create ref' })
   }
   onStage(100, 'done')
-  return { ok: true, commit: commit.sha.slice(0, 8), files: files.length, skipped, machine: machine.name }
+  return {
+    ok: true,
+    commit: commit.sha.slice(0, 8),
+    files: files.length,
+    skipped,
+    uploaded,
+    unchanged,
+    deleted,
+    purgedLegacy,
+    machine: machine.name,
+  }
 }
 
 async function readTreeFlat(call, slug, treeSha, prefix, out) {
@@ -718,7 +855,6 @@ async function runPull(ctx, config, token, onStage, sourceId) {
     for (const entry of item.entries) wanted.push({ entry, norm: normalizeKey(entry.key) })
   }
 
-  const actions = []
   const list = [...remote.keys()].filter((key) => {
     if (wanted.some(({ norm }) => key === norm || key.startsWith(`${norm}/`))) return true
     return wanted.some(({ norm }) => legacyAltKey(norm) !== undefined && (key === legacyAltKey(norm) || key.startsWith(`${legacyAltKey(norm)}/`)))
@@ -726,8 +862,7 @@ async function runPull(ctx, config, token, onStage, sourceId) {
   const total = list.length
   let done = 0
   onStage(15, 'blobs')
-  for (const key of list) {
-    // Find the destination: direct match, or legacy alternate mapping.
+  const pullResults = await mapPool(list, TRANSFER_CONCURRENCY, async (key) => {
     let target
     let sub = ''
     for (const { entry, norm } of wanted) {
@@ -735,26 +870,37 @@ async function runPull(ctx, config, token, onStage, sourceId) {
       const alt = legacyAltKey(norm)
       if (alt !== undefined && (key === alt || key.startsWith(`${alt}/`))) { target = entry; sub = key.slice(alt.length); break }
     }
-    if (target === undefined) continue
+    if (target === undefined) {
+      done += 1
+      return undefined
+    }
     const dest = sub === '' ? target.from : `${target.from}/${sub}`
-    if (pathIsForbidden(dest) || sub === '') continue // never write whole-root secrets; skip root aliases
-    const blobPath = key.replaceAll('#', '%23').replaceAll('?', '%3F')
-    const raw = await fetch(`${API}/repos/${slug}/contents/${encodeURI(blobPath)}?ref=${BRANCH}`, {
+    if (pathIsForbidden(dest) || sub === '') {
+      done += 1
+      return undefined
+    }
+    // Prefer git blob API via raw contents; retryable through fetch with timeout.
+    const blobPath = srcPrefix ? `${srcPrefix}${key}` : key
+    const encoded = blobPath.split('/').map(encodeURIComponent).join('/')
+    const raw = await fetch(`${API}/repos/${slug}/contents/${encoded}?ref=${BRANCH}`, {
       headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github.raw', 'user-agent': 'super-deepseek-harness-git' },
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(90_000),
     })
-    if (!raw.ok) continue
+    if (!raw.ok) {
+      done += 1
+      return undefined
+    }
     let content = Buffer.from(await raw.arrayBuffer())
-    // Un-sanitize machine-specific absolute paths for THIS machine (pull direction).
     if (isTextPath(key, content.length) && content.includes(HOME_PLACEHOLDER)) {
       content = Buffer.from(unsanitizeText(content.toString('utf8')), 'utf8')
     }
     await fs.promises.mkdir(path.dirname(dest), { recursive: true })
     await fs.promises.writeFile(dest, content)
-    actions.push(key)
     done += 1
-    if (done % 25 === 0 || done === total) onStage(15 + Math.round((done / Math.max(1, total)) * 80), 'blobs')
-  }
+    if (done % 10 === 0 || done === total) onStage(15 + Math.round((done / Math.max(1, total)) * 80), 'blobs')
+    return key
+  })
+  const actions = pullResults.filter(Boolean)
   onStage(100, 'done')
   const profileRestored = actions.some((key) => key === 'profile/package.json' || key.startsWith('profile/'))
   let depsPlan
@@ -1257,9 +1403,22 @@ async function routeRequest(ctx, config, request) {
       const { fs } = await nodeModules()
       try {
         const result = kind === 'push'
-          ? await runPush(ctx, config, token, onStage)
+          ? await runPush(ctx, config, token, onStage, {
+              purgeLegacy: body.purgeLegacy === true,
+              forceAll: body.forceAll === true,
+            })
           : await runPull(ctx, config, token, onStage, sourceId)
-        const summary = { kind, files: result.files ?? (result.actions?.length ?? 0), skipped: result.skipped ?? 0, commit: result.commit, source: result.source ?? sourceId }
+        const summary = {
+          kind,
+          files: result.files ?? (result.actions?.length ?? 0),
+          skipped: result.skipped ?? 0,
+          uploaded: result.uploaded,
+          unchanged: result.unchanged,
+          deleted: result.deleted,
+          purgedLegacy: result.purgedLegacy,
+          commit: result.commit,
+          source: result.source ?? sourceId,
+        }
         await recordHistory(fs, 'sync', summary)
         setProgress(kind, {
           running: false, percent: 100, stage: 'done', error: undefined,

@@ -49,7 +49,11 @@ window.__ModuleLoader__.load({
         syncing: 'Pushing… {p}% · {s}',
         restoring: 'Updating local… {p}% · {s}',
         pushDone: 'Pushed to GitHub ✓',
-        pushDoneSummary: 'Pushed ✓ · +{a} ~{m} -{d} · {n} files',
+        pushDoneSummary: 'Pushed ✓ · up {u} · same {s} · del {d} · legacy {l}',
+        cleanRebuild: 'Clean rebuild…',
+        cleanRebuildHint: 'Delete stale remote files for this machine, purge old root leftovers, re-upload checked items.',
+        confirmCleanRebuild: 'Rebuild a clean remote snapshot for THIS machine? Stale files under machines/<you>/ will be removed; optional purge of pre-v1.3 root junk. Other machines’ folders are kept.',
+        purgeLegacyOpt: 'Also purge legacy root files (outside machines/)',
         pullDone: 'Local updated — restart DeepSeek Harness / DSH NEXT to apply',
         pullDoneRestart: 'Please restart the app to load restored config',
         failed: 'Failed',
@@ -145,7 +149,11 @@ window.__ModuleLoader__.load({
         syncing: '推送中… {p}% · {s}',
         restoring: '更新本地… {p}% · {s}',
         pushDone: '已推送到 GitHub ✓',
-        pushDoneSummary: '已推送 ✓ · +{a} ~{m} -{d} · 共 {n} 个文件',
+        pushDoneSummary: '已推送 ✓ · 上传 {u} · 未变 {s} · 清理 {d} · 旧残留 {l}',
+        cleanRebuild: '重建干净快照…',
+        cleanRebuildHint: '删除本机远端多余文件、清理仓库根目录旧版残留，再按勾选项重新上传。',
+        confirmCleanRebuild: '确定重建本机干净远端快照？将删除 machines/<本机>/ 下多余文件，并可清除 machines/ 之外的旧版残留。其他机器的目录会保留。',
+        purgeLegacyOpt: '同时清理仓库根目录旧版残留（machines/ 以外）',
         pullDone: '本地已更新 —— 请重启 DeepSeek Harness / DSH NEXT 生效',
         pullDoneRestart: '请重启应用以加载恢复后的配置',
         failed: '失败',
@@ -414,11 +422,15 @@ window.__ModuleLoader__.load({
               const wasDeps = prev.deps?.running === true
               if (wasPush && value.push.running === false && value.push.stage !== 'error') {
                 const r = value.push.result
-                if (lastDiffSummary) {
-                  flash({ kind: 'ok', text: t('pushDoneSummary', { a: lastDiffSummary.a, m: lastDiffSummary.m, d: lastDiffSummary.d, n: r?.files ?? lastDiffSummary.n }) })
-                } else {
-                  flash({ kind: 'ok', text: t('pushDone') })
-                }
+                flash({
+                  kind: 'ok',
+                  text: t('pushDoneSummary', {
+                    u: r?.uploaded ?? 0,
+                    s: r?.unchanged ?? 0,
+                    d: r?.deleted ?? 0,
+                    l: r?.purgedLegacy ?? 0,
+                  }),
+                })
               }
               if (wasPush && value.push.stage === 'error') flash({ kind: 'err', text: `${t('failed')}: ${value.push.error ?? ''}` })
               if (wasPull && value.pull.running === false && value.pull.stage !== 'error') {
@@ -597,18 +609,24 @@ window.__ModuleLoader__.load({
         } catch (error) { flash({ kind: 'err', text: String(error.message ?? error) }) }
         setBusy('')
       }
-      const confirmPush = async () => {
-        if (!diff) return
+      const confirmPush = async (extra = {}) => {
         setPreviewOpen(false)
         setBusy('push'); flash(undefined)
         try {
-          await post('push', {})
+          await post('push', extra)
           setDiff(null)
           refresh(true)
         } catch (error) {
           flash({ kind: 'err', text: String(error.message ?? error) })
         }
         setBusy('')
+      }
+      const cleanRebuild = async () => {
+        if (!repo.trim()) { flash({ kind: 'err', text: t('needRepo') }); return }
+        if (!signedIn) { flash({ kind: 'err', text: t('needSignIn') }); return }
+        if (!window.confirm(t('confirmCleanRebuild'))) return
+        const purgeLegacy = window.confirm(t('purgeLegacyOpt'))
+        await confirmPush({ forceAll: true, purgeLegacy })
       }
 
       const renderItem = (item, index, list) => h('label', {
@@ -717,7 +735,13 @@ window.__ModuleLoader__.load({
               style: S.btn(false, syncing || busy === 'deps'),
               disabled: syncing || busy === 'deps',
               onClick: () => openDepsPlan(),
-            }, t('depsOpen'))),
+            }, t('depsOpen')),
+            h('button', {
+              style: S.btn(false, syncing || !signedIn || busy === 'push'),
+              disabled: syncing || !signedIn || busy === 'push',
+              title: t('cleanRebuildHint'),
+              onClick: cleanRebuild,
+            }, t('cleanRebuild'))),
 
           depsOpen && depsPlan && h('div', { style: S.panel },
             h('div', { style: { ...S.blockTitle, marginBottom: 6, justifyContent: 'space-between' } }, t('depsTitle'),
@@ -796,7 +820,7 @@ window.__ModuleLoader__.load({
             h('div', { style: { ...S.blockTitle, marginBottom: 4 } }, t('confirmPushTitle')),
             renderDiffList(diff),
             h('div', { style: { ...S.btnRow, marginTop: 10 } },
-              h('button', { style: S.btn(true, syncing || busy === 'push'), disabled: syncing || busy === 'push', onClick: confirmPush }, t('startPush')),
+              h('button', { style: S.btn(true, syncing || busy === 'push'), disabled: syncing || busy === 'push', onClick: () => confirmPush({}) }, t('startPush')),
               h('button', { style: S.btn(false, false), onClick: () => { setPreviewOpen(false); setDiff(null) } }, t('cancel')))),
           !previewOpen && !restoreOpen && h('div', { style: { ...S.remote, marginTop: 8 } }, t('diffHint'))),
 

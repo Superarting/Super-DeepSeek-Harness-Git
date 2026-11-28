@@ -82,6 +82,7 @@ ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" \
 
 | 版本 | 说明 |
 |---|---|
+| 1.3.6 | 推送/拉取 8 路并发 + SHA 缓存跳过未改文件 + API 限流重试;推送自动删除本机命名空间多余文件;「重建干净快照」可清理旧版根目录残留;修复机器布局拉取路径 |
 | 1.3.5 | 恢复配置后可选安装插件依赖(勾选 registry/可用 link);失效 link: 提示并从本机清单移除;profile 内 pnpm install(官网/DSH NEXT 运行时);可随时「安装插件依赖…」 |
 | 1.3.4 | 交互全面优化:「推送到云端 / 同步更新本地」文案与布局;反馈贴在操作区;机器选择内嵌确认;自动发现折叠与危险项标记;插件更新上移;进度阶段中文;推送摘要;多机 peer 提示;运行环境检测(官网/社区 DSH NEXT);meta 记录 edition/pluginVersion |
 | 1.3.3 | 修复恢复/同步/检查更新报 `unknown op`(前端 GET 与后端 POST 不一致);读操作双方法兼容;修复自更新版本检测(raw package.json);同步预览后可确认推送;更新后自动尝试 pnpm install;install.sh 支持 DSH NEXT.app |
