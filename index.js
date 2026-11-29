@@ -741,7 +741,7 @@ async function runDiff(ctx, config) {
 /**
  * @param {{ purgeLegacy?: boolean, forceAll?: boolean, signal?: AbortSignal }} [opts]
  * - purgeLegacy: also delete repo-root files outside machines/ (old v1.2 layout junk)
- * - forceAll: ignore local sha cache and re-upload every file under this machine
+ * - forceAll: ignore local sha cache and re-hash; still skip upload when remote blob SHA matches
  */
 async function runPush(ctx, config, token, onStage, opts = {}) {
   const { fs, path, os } = await nodeModules()
@@ -829,7 +829,8 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
       }
     }
 
-    if (sha && existing.get(norm) === sha && !forceAll) {
+    // Cache hit: remote already has this blob — never re-upload (forceAll only bypasses cache).
+    if (sha && existing.get(norm) === sha) {
       finishProgress()
       return { unchanged: 1, uploaded: 0, entry: undefined, cacheKey, sha }
     }
@@ -842,7 +843,8 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     }
     sha = gitSha1('blob', content)
 
-    if (existing.get(norm) === sha && !forceAll) {
+    // Same content already on remote → skip create-blob (this is what made 清空极慢).
+    if (existing.get(norm) === sha) {
       finishProgress()
       return { unchanged: 1, uploaded: 0, entry: undefined, cacheKey, sha }
     }
@@ -891,7 +893,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
   {
     const content = Buffer.from(JSON.stringify(meta, null, 2), 'utf8')
     const sha = gitSha1('blob', content)
-    if (existing.get(metaPath) !== sha || forceAll) {
+    if (existing.get(metaPath) !== sha) {
       await call(`/repos/${slug}/git/blobs`, { method: 'POST', body: { content: content.toString('base64'), encoding: 'base64' }, label: 'meta blob' })
       treeEntries.push({ path: metaPath, mode: '100644', type: 'blob', sha })
       uploaded += 1

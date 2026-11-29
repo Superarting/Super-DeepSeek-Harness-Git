@@ -52,8 +52,8 @@ window.__ModuleLoader__.load({
         pushDone: 'Pushed to GitHub ✓',
         pushDoneSummary: 'Pushed ✓ · up {u} · same {s} · del {d} · legacy {l}',
         cleanRebuild: 'Clear repo snapshot',
-        cleanRebuildHint: 'Delete stale remote files for this machine, purge old root leftovers, re-upload checked items.',
-        confirmCleanRebuild: 'Clear and rebuild remote snapshot for THIS machine? Stale files under machines/<you>/ will be removed; optional purge of pre-v1.3 root junk. Other machines\' folders are kept.',
+        cleanRebuildHint: 'Remove stale remote files for this machine (and optional legacy root junk). Unchanged files are not re-uploaded.',
+        confirmCleanRebuild: 'Clear stale remote files for THIS machine? Extra paths under machines/<you>/ will be deleted; unchanged files stay. Optional purge of pre-v1.3 root junk. Other machines\' folders are kept.',
         purgeLegacyOpt: 'Also purge legacy root files (outside machines/)',
         stop: 'Stop',
         stopped: 'Stopped',
@@ -155,8 +155,8 @@ window.__ModuleLoader__.load({
         pushDone: '已推送到 GitHub ✓',
         pushDoneSummary: '已推送 ✓ · 上传 {u} · 未变 {s} · 清理 {d} · 旧残留 {l}',
         cleanRebuild: '清空仓快照',
-        cleanRebuildHint: '删除本机远端多余文件、清理仓库根目录旧版残留，再按勾选项重新上传。',
-        confirmCleanRebuild: '确定清空并重建本机远端快照？将删除 machines/<本机>/ 下多余文件，并可清除 machines/ 之外的旧版残留。其他机器的目录会保留。',
+        cleanRebuildHint: '删除本机远端多余文件，可选清理根目录旧版残留。内容未改的文件不会重新上传。',
+        confirmCleanRebuild: '确定清理本机远端多余文件？将删除 machines/<本机>/ 下已不在勾选项中的路径；内容相同的文件不重传。可同时清除 machines/ 之外的旧版残留。其他机器目录保留。',
         purgeLegacyOpt: '同时清理仓库根目录旧版残留（machines/ 以外）',
         stop: '停止',
         stopped: '已停止',
@@ -638,7 +638,9 @@ window.__ModuleLoader__.load({
         if (!signedIn) { flash({ kind: 'err', text: t('needSignIn') }); return }
         if (!window.confirm(t('confirmCleanRebuild'))) return
         const purgeLegacy = window.confirm(t('purgeLegacyOpt'))
-        await confirmPush({ forceAll: true, purgeLegacy })
+        // Do not forceAll: that re-uploaded every blob (~4000+) and made 清空 unbearably slow.
+        // Stale remote paths are already deleted on push; purgeLegacy cleans pre-v1.3 root junk.
+        await confirmPush({ purgeLegacy })
       }
       const stopSync = async () => {
         const kind = push.running ? 'push' : (pull.running ? 'pull' : (depsProg.running ? 'deps' : undefined))
