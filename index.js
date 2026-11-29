@@ -31,13 +31,15 @@ const MAX_HISTORY = 30
 const BACKUP_DIR = `${NS}/backups`
 const BACKUP_MAX = 20
 const API = 'https://api.github.com'
-const MAX_BLOB_BYTES = 80 * 1024 * 1024
+/** Soft skip for absurd locals; real GitHub upload uses 12MB chunks (no per-file cap for users). */
+const MAX_BLOB_BYTES = 2 * 1024 * 1024 * 1024
 /**
- * Max compressed bytes per pack volume.
- * GitHub create-blob sends base64 inside JSON (~4/3 size). Bodies near 50–90MB
- * often return bare HTTP 400 with an empty body — so keep volumes small.
+ * Max bytes per GitHub create-blob request body payload (raw, before base64).
+ * Large JSON bodies return HTTP 400 with empty body — keep each request small.
+ * Oversized single files are split into raw chunks instead of failing.
  */
 const PACK_PART_MAX_BYTES = 12 * 1024 * 1024
+const BUNDLE_CHUNKS_DIR = `${BUNDLE_DIR}/chunks`
 const DISCOVER_MAX = 40
 /** Concurrent GitHub blob upload/download workers (keeps API usable without hammering). */
 const TRANSFER_CONCURRENCY = 4
@@ -830,9 +832,21 @@ function partArchiveRel(index) {
   return `${BUNDLE_DIR}/snapshot.part${String(index).padStart(3, '0')}.tar.gz`
 }
 
+function chunkIdForKey(key) {
+  return crypto.createHash('sha1').update(key).digest('hex').slice(0, 16)
+}
+
+function splitBuffer(buf, maxBytes) {
+  const out = []
+  for (let off = 0; off < buf.length; off += maxBytes) {
+    out.push(Buffer.from(buf.subarray(off, Math.min(off + maxBytes, buf.length))))
+  }
+  return out.length ? out : [Buffer.alloc(0)]
+}
+
 /**
- * Build one or more tar.gz buffers, each <= maxBytes.
- * Stages once; splits the file list recursively when a volume is too large.
+ * Build tar.gz volumes (<= maxBytes) plus optional raw-chunk entries for huge singles
+ * (e.g. large session.zstd that won't shrink under gzip).
  */
 async function buildPackVolumes(fs, pathMod, files, stagingRoot, workDir, maxBytes, onProgress) {
   const relOf = (file) => normalizeKey(file.key).replace(/^\/+/, '')
@@ -845,12 +859,25 @@ async function buildPackVolumes(fs, pathMod, files, stagingRoot, workDir, maxByt
     return fs.promises.readFile(archivePath)
   }
 
+  const asChunked = async (file) => {
+    const key = relOf(file)
+    const staged = pathMod.join(stagingRoot, key)
+    const raw = await fs.promises.readFile(staged)
+    return {
+      type: 'chunks',
+      key,
+      files: [file],
+      chunks: splitBuffer(raw, maxBytes),
+      bytes: raw.length,
+    }
+  }
+
   const fit = async (subset, tag) => {
     const buf = await packSubset(subset, tag)
-    if (buf.length <= maxBytes) return [{ buf, files: subset }]
+    if (buf.length <= maxBytes) return [{ type: 'tar', buf, files: subset }]
     if (subset.length <= 1) {
-      const name = subset[0] ? relOf(subset[0]) : '?'
-      throw new Error(`单文件「${name}」打包后仍超过 ${Math.round(maxBytes / 1024 / 1024)}MB，请取消勾选该项`)
+      // Single file too big for one blob — raw-chunk instead of failing.
+      return [await asChunked(subset[0])]
     }
     const mid = Math.ceil(subset.length / 2)
     const left = await fit(subset.slice(0, mid), `${tag}a`)
@@ -858,12 +885,24 @@ async function buildPackVolumes(fs, pathMod, files, stagingRoot, workDir, maxByt
     return [...left, ...right]
   }
 
-  // Prefer size-balanced first cut so we rarely recurse deep.
+  // Huge files go straight to chunking; small ones batch into tar volumes.
+  const huge = []
+  const normal = []
+  for (const file of files) {
+    if (file.size > maxBytes) huge.push(file)
+    else normal.push(file)
+  }
+
+  const volumes = []
+  for (const file of huge) {
+    volumes.push(await asChunked(file))
+  }
+
   const targetRaw = Math.max(8 * 1024 * 1024, Math.floor(maxBytes * 1.6))
   const batches = []
   let batch = []
   let batchSize = 0
-  for (const file of files) {
+  for (const file of normal) {
     if (batch.length > 0 && batchSize + file.size > targetRaw) {
       batches.push(batch)
       batch = []
@@ -874,11 +913,10 @@ async function buildPackVolumes(fs, pathMod, files, stagingRoot, workDir, maxByt
   }
   if (batch.length) batches.push(batch)
 
-  const volumes = []
   for (let i = 0; i < batches.length; i += 1) {
     const fitted = await fit(batches[i], `vol${i}`)
     volumes.push(...fitted)
-    if (onProgress) onProgress(i + 1, batches.length)
+    if (onProgress) onProgress(i + 1, Math.max(1, batches.length))
   }
   return volumes
 }
@@ -913,8 +951,17 @@ async function putBlob(call, slug, existing, repoPath, content, label) {
 async function uploadPackVolumesResilient({
   call, slug, existing, prefix, volumes, treeEntries, stagingRoot, workDir, fs, pathMod, onStage, signal,
 }) {
-  const queue = volumes.map((v, i) => ({ buf: v.buf, files: v.files, tag: `up${i}` }))
+  const queue = volumes.map((v, i) => ({
+    type: v.type || (v.chunks ? 'chunks' : 'tar'),
+    buf: v.buf,
+    files: v.files,
+    chunks: v.chunks,
+    key: v.key,
+    bytes: v.bytes,
+    tag: `up${i}`,
+  }))
   const partMeta = []
+  const chunkedFiles = []
   let uploaded = 0
   let unchanged = 0
   let partIndex = 0
@@ -929,26 +976,57 @@ async function uploadPackVolumesResilient({
     return fs.promises.readFile(archivePath)
   }
 
+  const uploadChunkedFile = async (key, chunks, bytes) => {
+    const id = chunkIdForKey(key)
+    const parts = []
+    for (let i = 0; i < chunks.length; i += 1) {
+      throwIfAborted(signal)
+      const repoRel = `${BUNDLE_CHUNKS_DIR}/${id}/${String(i).padStart(3, '0')}.bin`
+      const put = await putBlob(call, slug, existing, `${prefix}${repoRel}`, chunks[i], `chunk ${key} ${i + 1}/${chunks.length}`)
+      if (put.entry) { treeEntries.push(put.entry); uploaded += 1 }
+      else unchanged += 1
+      parts.push(repoRel)
+    }
+    chunkedFiles.push({ key, id, parts, bytes: bytes ?? chunks.reduce((n, c) => n + c.length, 0) })
+  }
+
   while (queue.length > 0) {
     throwIfAborted(signal)
     const vol = queue.shift()
+
+    if (vol.type === 'chunks') {
+      const key = vol.key || (vol.files?.[0] ? relOf(vol.files[0]) : '')
+      const chunks = vol.chunks || splitBuffer(vol.buf || Buffer.alloc(0), PACK_PART_MAX_BYTES)
+      if (!key || chunks.length === 0) continue
+      await uploadChunkedFile(key, chunks, vol.bytes)
+      onStage(55 + Math.min(14, Math.round(((partIndex + chunkedFiles.length) / Math.max(totalHint, 1)) * 14)), 'blobs', {
+        done: partIndex + chunkedFiles.length,
+        total: Math.max(totalHint, partIndex + chunkedFiles.length + queue.length),
+      })
+      continue
+    }
+
     if (!vol.files?.length) continue
 
     if (vol.buf.length > PACK_PART_MAX_BYTES) {
       if (vol.files.length <= 1) {
-        throw new Error(`「${relOf(vol.files[0])}」压缩后仍超过 ${Math.round(PACK_PART_MAX_BYTES / 1024 / 1024)}MB，请取消勾选该大文件/技能后重试`)
+        // Fall back to raw file chunks (session.zstd etc. already compressed).
+        const key = relOf(vol.files[0])
+        const staged = pathMod.join(stagingRoot, key)
+        const raw = await fs.promises.readFile(staged)
+        await uploadChunkedFile(key, splitBuffer(raw, PACK_PART_MAX_BYTES), raw.length)
+        continue
       }
       const mid = Math.ceil(vol.files.length / 2)
       const leftFiles = vol.files.slice(0, mid)
       const rightFiles = vol.files.slice(mid)
       queue.unshift(
-        { buf: await rebuild(leftFiles, `${vol.tag}L`), files: leftFiles, tag: `${vol.tag}L` },
-        { buf: await rebuild(rightFiles, `${vol.tag}R`), files: rightFiles, tag: `${vol.tag}R` },
+        { type: 'tar', buf: await rebuild(leftFiles, `${vol.tag}L`), files: leftFiles, tag: `${vol.tag}L` },
+        { type: 'tar', buf: await rebuild(rightFiles, `${vol.tag}R`), files: rightFiles, tag: `${vol.tag}R` },
       )
       continue
     }
 
-    // Always use partNNN names — resilient to mid-flight resplit; pull reads manifest.paths.
     const repoRel = partArchiveRel(partIndex)
     const repoPath = `${prefix}${repoRel}`
 
@@ -964,7 +1042,8 @@ async function uploadPackVolumesResilient({
       })
       partIndex += 1
       onStage(55 + Math.min(14, Math.round((partIndex / Math.max(totalHint, partIndex)) * 14)), 'blobs', {
-        done: partIndex, total: Math.max(totalHint, partIndex + queue.length),
+        done: partIndex + chunkedFiles.length,
+        total: Math.max(totalHint, partIndex + chunkedFiles.length + queue.length),
       })
     } catch (error) {
       if (isPayloadTooLargeError(error) && vol.files.length > 1) {
@@ -972,16 +1051,23 @@ async function uploadPackVolumesResilient({
         const leftFiles = vol.files.slice(0, mid)
         const rightFiles = vol.files.slice(mid)
         queue.unshift(
-          { buf: await rebuild(leftFiles, `${vol.tag}a`), files: leftFiles, tag: `${vol.tag}a` },
-          { buf: await rebuild(rightFiles, `${vol.tag}b`), files: rightFiles, tag: `${vol.tag}b` },
+          { type: 'tar', buf: await rebuild(leftFiles, `${vol.tag}a`), files: leftFiles, tag: `${vol.tag}a` },
+          { type: 'tar', buf: await rebuild(rightFiles, `${vol.tag}b`), files: rightFiles, tag: `${vol.tag}b` },
         )
+        continue
+      }
+      if (isPayloadTooLargeError(error) && vol.files.length === 1) {
+        const key = relOf(vol.files[0])
+        const staged = pathMod.join(stagingRoot, key)
+        const raw = await fs.promises.readFile(staged)
+        await uploadChunkedFile(key, splitBuffer(raw, Math.floor(PACK_PART_MAX_BYTES * 0.75)), raw.length)
         continue
       }
       throw error
     }
   }
 
-  return { partMeta, uploaded, unchanged }
+  return { partMeta, chunkedFiles, uploaded, unchanged }
 }
 
 function bundlePaths(prefix) {
@@ -1167,10 +1253,15 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
       uploaded += up.uploaded
       unchanged += up.unchanged
       const partMeta = up.partMeta
+      const chunkedFiles = up.chunkedFiles || []
       const totalBytes = partMeta.reduce((n, p) => n + (p.bytes || 0), 0)
+        + chunkedFiles.reduce((n, c) => n + (c.bytes || 0), 0)
 
-      const keepBundle = new Set(partMeta.map((p) => `${prefix}${p.path}`).concat([`${prefix}${BUNDLE_MANIFEST}`]))
-      // Also drop legacy single-archive name if we now use parts.
+      const keepBundle = new Set([`${prefix}${BUNDLE_MANIFEST}`])
+      for (const p of partMeta) keepBundle.add(`${prefix}${p.path}`)
+      for (const cf of chunkedFiles) {
+        for (const part of cf.parts || []) keepBundle.add(`${prefix}${part}`)
+      }
       for (const [remotePath] of existing) {
         if (!remotePath.startsWith(`${prefix}${BUNDLE_DIR}/`)) continue
         if (keepBundle.has(remotePath)) continue
@@ -1180,10 +1271,11 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
 
       const manifest = {
         format: 'tar.gz.parts',
-        version: 2,
+        version: 3,
         fileCount: files.length,
         archiveBytes: totalBytes,
         parts: partMeta,
+        chunkedFiles,
         createdAt: Date.now(),
         purpose: 'dsh-cross-machine-session-plugin-sync',
       }
@@ -1206,15 +1298,17 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
         pack: true,
         packFormat: manifest.format,
         packBytes: totalBytes,
-        packParts: partMeta.length,
+        packParts: partMeta.length + chunkedFiles.length,
+        chunkedFiles: chunkedFiles.length,
       }
       const metaPut = await putBlob(call, slug, existing, metaPath, Buffer.from(JSON.stringify(meta, null, 2), 'utf8'), 'meta blob')
       if (metaPut.entry) { treeEntries.push(metaPut.entry); uploaded += metaPut.uploaded }
 
-      const flags = [purgeLegacy ? 'purge-legacy' : '', `pack×${partMeta.length}`].filter(Boolean).join(',')
+      const volLabel = partMeta.length + chunkedFiles.length
+      const flags = [purgeLegacy ? 'purge-legacy' : '', `pack×${volLabel}`].filter(Boolean).join(',')
       const committed = await commitTreeAndRef(call, slug, {
         baseCommitSha, baseTreeSha, treeEntries,
-        message: `sync[${machine.name}] pack ${files.length} files / ${partMeta.length} vol (${flags}) from DeepSeek Harness (${new Date().toISOString()})`,
+        message: `sync[${machine.name}] pack ${files.length} files / ${volLabel} vol (${flags}) from DeepSeek Harness (${new Date().toISOString()})`,
         onStage, signal,
       })
       onStage(100, 'done')
@@ -1230,7 +1324,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
         machine: machine.name,
         pack: true,
         packBytes: totalBytes,
-        packParts: partMeta.length,
+        packParts: volLabel,
         noop: committed.noop,
       }
     } finally {
@@ -1432,10 +1526,14 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
   const hasPack = Boolean(
     (bundleManifestPath && full.has(bundleManifestPath))
     || (bundleArchivePath && full.has(bundleArchivePath))
-    || [...full.keys()].some((p) => srcPrefix && p.startsWith(`${srcPrefix}${BUNDLE_DIR}/snapshot.part`)),
+    || [...full.keys()].some((p) => srcPrefix && (
+      p.startsWith(`${srcPrefix}${BUNDLE_DIR}/snapshot.part`)
+      || p.startsWith(`${srcPrefix}${BUNDLE_CHUNKS_DIR}/`)
+    )),
   )
   if (hasPack && srcPrefix) {
     let partRels = []
+    let chunkedFiles = []
     if (bundleManifestPath && full.has(bundleManifestPath)) {
       try {
         const rawMan = await downloadRawBlob(token, slug, bundleManifestPath, signal, 'bundle manifest')
@@ -1445,9 +1543,10 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
         } else if (man.format === 'tar.gz') {
           partRels = [BUNDLE_ARCHIVE]
         }
+        if (Array.isArray(man.chunkedFiles)) chunkedFiles = man.chunkedFiles
       } catch { /* fall through to path sniffing */ }
     }
-    if (partRels.length === 0) {
+    if (partRels.length === 0 && chunkedFiles.length === 0) {
       if (full.has(bundleArchivePath)) partRels = [BUNDLE_ARCHIVE]
       else {
         partRels = [...full.keys()]
@@ -1456,9 +1555,10 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
           .sort()
       }
     }
-    if (partRels.length === 0) throw new Error('pack snapshot missing archive parts')
+    if (partRels.length === 0 && chunkedFiles.length === 0) throw new Error('pack snapshot missing archive parts')
 
-    onStage(20, 'download', { done: 0, total: partRels.length })
+    const downloadTotal = partRels.length + chunkedFiles.reduce((n, c) => n + (c.parts?.length || 0), 0)
+    onStage(20, 'download', { done: 0, total: Math.max(1, downloadTotal) })
     const tmpRoot = path.join(os.tmpdir(), `${NS}-pull-${Date.now()}`)
     const extractRoot = path.join(tmpRoot, 'tree')
     const actions = []
@@ -1470,9 +1570,9 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
         const archiveBuf = await downloadRawBlob(token, slug, repoPath, signal, `bundle part ${i + 1}/${partRels.length}`)
         const archiveFile = path.join(tmpRoot, `part-${i}.tar.gz`)
         await fs.promises.writeFile(archiveFile, archiveBuf)
-        onStage(20 + Math.round(((i + 0.5) / partRels.length) * 25), 'download', { done: i + 1, total: partRels.length })
+        onStage(20 + Math.round(((i + 0.5) / Math.max(1, downloadTotal)) * 25), 'download', { done: i + 1, total: downloadTotal })
         await extractTarGz(archiveFile, extractRoot)
-        onStage(45 + Math.round(((i + 1) / partRels.length) * 20), 'unpack', { done: i + 1, total: partRels.length })
+        onStage(45 + Math.round(((i + 1) / Math.max(1, partRels.length)) * 15), 'unpack', { done: i + 1, total: partRels.length })
       }
       const walk = async (dir, rel = '') => {
         const entries = await fs.promises.readdir(dir, { withFileTypes: true })
@@ -1491,11 +1591,33 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
             await fs.promises.mkdir(path.dirname(dest), { recursive: true })
             await fs.promises.writeFile(dest, content)
             actions.push(key)
-            if (actions.length % 50 === 0) onStage(70 + Math.min(25, Math.round(actions.length / 100)), 'unpack', { done: actions.length, total: actions.length })
+            if (actions.length % 50 === 0) onStage(65 + Math.min(20, Math.round(actions.length / 100)), 'unpack', { done: actions.length, total: actions.length })
           }
         }
       }
-      await walk(extractRoot)
+      if (partRels.length > 0) await walk(extractRoot)
+
+      // Reassemble oversized singles (session.zstd etc.) from raw chunks.
+      for (let ci = 0; ci < chunkedFiles.length; ci += 1) {
+        throwIfAborted(signal)
+        const cf = chunkedFiles[ci]
+        if (!cf?.key || !Array.isArray(cf.parts) || cf.parts.length === 0) continue
+        const dest = mapKeyToDest(cf.key)
+        if (!dest) continue
+        const pieces = []
+        for (let pi = 0; pi < cf.parts.length; pi += 1) {
+          const piece = await downloadRawBlob(token, slug, `${srcPrefix}${cf.parts[pi]}`, signal, `chunk ${cf.key} ${pi + 1}/${cf.parts.length}`)
+          pieces.push(piece)
+        }
+        let content = Buffer.concat(pieces)
+        if (isTextPath(cf.key, content.length) && content.includes(HOME_PLACEHOLDER)) {
+          content = Buffer.from(unsanitizeText(content.toString('utf8')), 'utf8')
+        }
+        await fs.promises.mkdir(path.dirname(dest), { recursive: true })
+        await fs.promises.writeFile(dest, content)
+        actions.push(cf.key)
+        onStage(85 + Math.round(((ci + 1) / chunkedFiles.length) * 10), 'unpack', { done: ci + 1, total: chunkedFiles.length })
+      }
     } finally {
       await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {})
     }
