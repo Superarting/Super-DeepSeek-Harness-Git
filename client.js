@@ -13,13 +13,13 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const STAGE_ZH = {
-      start: '准备中', collect: '收集文件', base: '读取远端提交', blobs: '上传/下载文件', 'tree-read': '读取远端树',
+      start: '准备中', collect: '收集文件', base: '读取远端提交', blobs: '上传/下载文件', clean: '清理远端多余文件', 'tree-read': '读取远端树',
       tree: '构建目录树', commit: '创建提交', ref: '更新分支', download: '下载文件',
       deps: '安装依赖', plan: '分析依赖', rewrite: '写入清单', pnpm: 'pnpm install',
       done: '完成', error: '出错', cancelled: '已停止',
     }
     const STAGE_EN = {
-      start: 'Preparing', collect: 'Collecting', base: 'Reading remote tip', blobs: 'Transferring', 'tree-read': 'Reading remote',
+      start: 'Preparing', collect: 'Collecting', base: 'Reading remote tip', blobs: 'Transferring', clean: 'Removing stale remote files', 'tree-read': 'Reading remote',
       tree: 'Building tree', commit: 'Committing', ref: 'Updating ref', download: 'Downloading',
       deps: 'Installing deps', plan: 'Planning', rewrite: 'Rewriting manifest', pnpm: 'pnpm install',
       done: 'Done', error: 'Error', cancelled: 'Stopped',
@@ -52,8 +52,8 @@ window.__ModuleLoader__.load({
         pushDone: 'Pushed to GitHub ✓',
         pushDoneSummary: 'Pushed ✓ · up {u} · same {s} · del {d} · legacy {l}',
         cleanRebuild: 'Clear repo snapshot',
-        cleanRebuildHint: 'Remove stale remote files for this machine (and optional legacy root junk). Unchanged files are not re-uploaded.',
-        confirmCleanRebuild: 'Clear stale remote files for THIS machine? Extra paths under machines/<you>/ will be deleted; unchanged files stay. Optional purge of pre-v1.3 root junk. Other machines\' folders are kept.',
+        cleanRebuildHint: 'Fast cleanup: delete stale remote paths for this machine (optional legacy root junk). Does not re-upload files.',
+        confirmCleanRebuild: 'Clear stale remote files for THIS machine? Extra paths under machines/<you>/ will be deleted. Files are NOT re-uploaded. Optional purge of pre-v1.3 root junk. Other machines\' folders are kept.',
         purgeLegacyOpt: 'Also purge legacy root files (outside machines/)',
         stop: 'Stop',
         stopped: 'Stopped',
@@ -155,8 +155,8 @@ window.__ModuleLoader__.load({
         pushDone: '已推送到 GitHub ✓',
         pushDoneSummary: '已推送 ✓ · 上传 {u} · 未变 {s} · 清理 {d} · 旧残留 {l}',
         cleanRebuild: '清空仓快照',
-        cleanRebuildHint: '删除本机远端多余文件，可选清理根目录旧版残留。内容未改的文件不会重新上传。',
-        confirmCleanRebuild: '确定清理本机远端多余文件？将删除 machines/<本机>/ 下已不在勾选项中的路径；内容相同的文件不重传。可同时清除 machines/ 之外的旧版残留。其他机器目录保留。',
+        cleanRebuildHint: '快速清理：只删除本机远端多余路径（可选根目录旧残留），不会重新上传文件。',
+        confirmCleanRebuild: '确定清理本机远端多余文件？将删除 machines/<本机>/ 下已不在勾选项中的路径，不会重新上传。可同时清除 machines/ 之外的旧版残留。其他机器目录保留。',
         purgeLegacyOpt: '同时清理仓库根目录旧版残留（machines/ 以外）',
         stop: '停止',
         stopped: '已停止',
@@ -638,9 +638,8 @@ window.__ModuleLoader__.load({
         if (!signedIn) { flash({ kind: 'err', text: t('needSignIn') }); return }
         if (!window.confirm(t('confirmCleanRebuild'))) return
         const purgeLegacy = window.confirm(t('purgeLegacyOpt'))
-        // Do not forceAll: that re-uploaded every blob (~4000+) and made 清空 unbearably slow.
-        // Stale remote paths are already deleted on push; purgeLegacy cleans pre-v1.3 root junk.
-        await confirmPush({ purgeLegacy })
+        // cleanOnly: delete stale/legacy remote paths + meta only — never re-upload ~4000 blobs.
+        await confirmPush({ purgeLegacy, cleanOnly: true })
       }
       const stopSync = async () => {
         const kind = push.running ? 'push' : (pull.running ? 'pull' : (depsProg.running ? 'deps' : undefined))

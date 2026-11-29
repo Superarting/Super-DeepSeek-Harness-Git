@@ -739,14 +739,16 @@ async function runDiff(ctx, config) {
 // ---------- push via REST ----------
 
 /**
- * @param {{ purgeLegacy?: boolean, forceAll?: boolean, signal?: AbortSignal }} [opts]
+ * @param {{ purgeLegacy?: boolean, forceAll?: boolean, cleanOnly?: boolean, signal?: AbortSignal }} [opts]
  * - purgeLegacy: also delete repo-root files outside machines/ (old v1.2 layout junk)
  * - forceAll: ignore local sha cache and re-hash; still skip upload when remote blob SHA matches
+ * - cleanOnly:「清空仓快照」fast path — only delete stale/legacy remote paths + refresh meta; no blob uploads
  */
 async function runPush(ctx, config, token, onStage, opts = {}) {
   const { fs, path, os } = await nodeModules()
   const purgeLegacy = opts.purgeLegacy === true
   const forceAll = opts.forceAll === true
+  const cleanOnly = opts.cleanOnly === true
   const signal = opts.signal
   throwIfAborted(signal)
   await writeBackup(fs, { op: 'push', configSnapshot: { repoUrl: config.repoUrl, accountLogin: config.accountLogin } })
@@ -781,7 +783,6 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     await readTreeFlat(call, slug, baseTreeSha, '', existing)
   }
 
-  onStage(20, 'blobs', { done: 0, total: files.length })
   const treeEntries = []
   const localKeys = new Set(files.map((file) => prefix + normalizeKey(file.key)))
   localKeys.add(metaPath)
@@ -805,6 +806,78 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     }
   }
 
+  // Fast path for「清空仓快照」: deletions + meta only (no per-file hash/upload).
+  if (cleanOnly) {
+    onStage(40, 'clean', { done: deleted + purgedLegacy, total: deleted + purgedLegacy })
+    let uploaded = 0
+    const edition = await detectEdition()
+    const pluginVersion = await localPackageVersion(fs).catch(() => '0.0.0')
+    const meta = {
+      id: machine.id,
+      name: machine.name,
+      platform: `${os.platform()}-${os.arch()}`,
+      home: HOME_PLACEHOLDER,
+      items: files.length,
+      lastPushAt: Date.now(),
+      edition: edition.id,
+      editionLabel: edition.label,
+      pluginVersion,
+      profile: dshDir().profile,
+      cleanOnly: true,
+    }
+    {
+      const content = Buffer.from(JSON.stringify(meta, null, 2), 'utf8')
+      const sha = gitSha1('blob', content)
+      if (existing.get(metaPath) !== sha) {
+        await call(`/repos/${slug}/git/blobs`, { method: 'POST', body: { content: content.toString('base64'), encoding: 'base64' }, label: 'meta blob' })
+        treeEntries.push({ path: metaPath, mode: '100644', type: 'blob', sha })
+        uploaded += 1
+      }
+    }
+    throwIfAborted(signal)
+    if (treeEntries.length === 0) {
+      onStage(100, 'done')
+      return {
+        ok: true, commit: baseCommitSha ? String(baseCommitSha).slice(0, 8) : undefined,
+        files: files.length, skipped, uploaded: 0, unchanged: files.length, deleted: 0, purgedLegacy: 0,
+        machine: machine.name, noop: true, cleanOnly: true,
+      }
+    }
+    onStage(72, 'tree')
+    const treeBody = baseTreeSha !== undefined
+      ? { base_tree: baseTreeSha, tree: treeEntries }
+      : { tree: treeEntries.filter((entry) => entry.sha !== null) }
+    const tree = await call(`/repos/${slug}/git/trees`, { method: 'POST', body: treeBody, label: 'create tree' })
+    throwIfAborted(signal)
+    onStage(86, 'commit')
+    const flags = [purgeLegacy ? 'purge-legacy' : '', 'clean'].filter(Boolean).join(',')
+    const message = `clean[${machine.name}] (${flags}) from DeepSeek Harness (${new Date().toISOString()})`
+    const commit = baseCommitSha !== undefined
+      ? await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha, parents: [baseCommitSha] }, label: 'create commit' })
+      : await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha }, label: 'create commit' })
+    throwIfAborted(signal)
+    onStage(94, 'ref')
+    if (baseCommitSha !== undefined) {
+      await call(`/repos/${slug}/git/refs/heads/${BRANCH}`, { method: 'PATCH', body: { sha: commit.sha }, label: 'update ref' })
+    } else {
+      await call(`/repos/${slug}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${BRANCH}`, sha: commit.sha }, label: 'create ref' })
+    }
+    onStage(100, 'done')
+    return {
+      ok: true,
+      commit: commit.sha.slice(0, 8),
+      files: files.length,
+      skipped,
+      uploaded,
+      unchanged: files.length,
+      deleted,
+      purgedLegacy,
+      machine: machine.name,
+      cleanOnly: true,
+    }
+  }
+
+  onStage(20, 'blobs', { done: 0, total: files.length })
   const shaCache = forceAll ? {} : await loadShaCache(fs)
   const nextCache = { ...shaCache }
   let done = 0
@@ -1591,6 +1664,7 @@ async function routeRequest(ctx, config, request) {
             ? await runPush(ctx, config, token, onStage, {
                 purgeLegacy: body.purgeLegacy === true,
                 forceAll: body.forceAll === true,
+                cleanOnly: body.cleanOnly === true,
                 signal: ac.signal,
               })
             : await runPull(ctx, config, token, onStage, sourceId, ac.signal)
