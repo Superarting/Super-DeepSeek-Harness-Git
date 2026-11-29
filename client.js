@@ -13,14 +13,16 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const STAGE_ZH = {
-      start: '准备中', collect: '收集文件', base: '读取远端提交', blobs: '上传/下载文件', clean: '清理远端多余文件', 'tree-read': '读取远端树',
-      tree: '构建目录树', commit: '创建提交', ref: '更新分支', download: '下载文件',
+      start: '准备中', collect: '收集文件', base: '读取远端提交', pack: '打包 tar.gz', unpack: '解压归档',
+      blobs: '上传/下载', clean: '清理远端多余文件', 'tree-read': '读取远端树',
+      tree: '构建目录树', commit: '创建提交', ref: '更新分支', download: '下载归档',
       deps: '安装依赖', plan: '分析依赖', rewrite: '写入清单', pnpm: 'pnpm install',
       done: '完成', error: '出错', cancelled: '已停止',
     }
     const STAGE_EN = {
-      start: 'Preparing', collect: 'Collecting', base: 'Reading remote tip', blobs: 'Transferring', clean: 'Removing stale remote files', 'tree-read': 'Reading remote',
-      tree: 'Building tree', commit: 'Committing', ref: 'Updating ref', download: 'Downloading',
+      start: 'Preparing', collect: 'Collecting', base: 'Reading remote tip', pack: 'Packing tar.gz', unpack: 'Extracting',
+      blobs: 'Transferring', clean: 'Removing stale remote files', 'tree-read': 'Reading remote',
+      tree: 'Building tree', commit: 'Committing', ref: 'Updating ref', download: 'Downloading archive',
       deps: 'Installing deps', plan: 'Planning', rewrite: 'Rewriting manifest', pnpm: 'pnpm install',
       done: 'Done', error: 'Error', cancelled: 'Stopped',
     }
@@ -50,7 +52,8 @@ window.__ModuleLoader__.load({
         restoring: 'Updating local… {p}% · {s}{c}',
         progressCount: ' · {d}/{t}',
         pushDone: 'Pushed to GitHub ✓',
-        pushDoneSummary: 'Pushed ✓ · up {u} · same {s} · del {d} · legacy {l}',
+        pushDoneSummary: 'Pushed ✓ · up {u} · same {s} · del {d} · legacy {l}{pack}',
+        pushPackSuffix: ' · pack {b}',
         cleanRebuild: 'Clear repo snapshot',
         cleanRebuildHint: 'Fast cleanup: delete stale remote paths for this machine (optional legacy root junk). Does not re-upload files.',
         confirmCleanRebuild: 'Clear stale remote files for THIS machine? Extra paths under machines/<you>/ will be deleted. Files are NOT re-uploaded. Optional purge of pre-v1.3 root junk. Other machines\' folders are kept.',
@@ -153,7 +156,8 @@ window.__ModuleLoader__.load({
         restoring: '更新本地… {p}% · {s}{c}',
         progressCount: ' · {d}/{t}',
         pushDone: '已推送到 GitHub ✓',
-        pushDoneSummary: '已推送 ✓ · 上传 {u} · 未变 {s} · 清理 {d} · 旧残留 {l}',
+        pushDoneSummary: '已推送 ✓ · 上传 {u} · 未变 {s} · 清理 {d} · 旧残留 {l}{pack}',
+        pushPackSuffix: ' · 打包 {b}',
         cleanRebuild: '清空仓快照',
         cleanRebuildHint: '快速清理：只删除本机远端多余路径（可选根目录旧残留），不会重新上传文件。',
         confirmCleanRebuild: '确定清理本机远端多余文件？将删除 machines/<本机>/ 下已不在勾选项中的路径，不会重新上传。可同时清除 machines/ 之外的旧版残留。其他机器目录保留。',
@@ -438,6 +442,9 @@ window.__ModuleLoader__.load({
                       s: r?.unchanged ?? 0,
                       d: r?.deleted ?? 0,
                       l: r?.purgedLegacy ?? 0,
+                      pack: r?.pack && r?.packBytes
+                        ? t('pushPackSuffix', { b: `${(r.packBytes / 1024 / 1024).toFixed(1)}MB` })
+                        : (r?.pack ? t('pushPackSuffix', { b: 'tar.gz' }) : ''),
                     }),
                   })
                 }

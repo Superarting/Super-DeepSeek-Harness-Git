@@ -9,9 +9,12 @@
  *   base commit → tree(per-file SHA-1) → commit → update ref
  *
  * This bypasses the git smart-HTTP protocol on github.com, which corporate
- * networks commonly block while api.github.com stays reachable. Downloads
- * (restore) read tree entries as raw blobs. Files >80 MiB are skipped
- * (REST blob limit; nothing in the sync scope legitimately exceeds it).
+ * networks commonly block while api.github.com stays reachable.
+ *
+ * v1.4+ pack mode: files are staged, compressed to machines/<id>/bundle/snapshot.tar.gz,
+ * and uploaded as 1–3 Git blobs instead of one API call per file. Pull detects the
+ * archive and extracts locally. Legacy per-file snapshots remain readable.
+ * Files / archives >80 MiB are skipped or rejected (REST blob limit).
  * The token lives in the DSH credential store.
  */
 
@@ -37,6 +40,12 @@ const DISCOVER_MAX = 40
 const TRANSFER_CONCURRENCY = 4
 const REQUEST_TIMEOUT_MS = 90_000
 const SHA_CACHE_FILE = `${NS}/sha-cache.json`
+/** Pack many files into one tar.gz so push/pull is ~1–3 API calls instead of thousands. */
+const BUNDLE_DIR = 'bundle'
+const BUNDLE_ARCHIVE = `${BUNDLE_DIR}/snapshot.tar.gz`
+const BUNDLE_MANIFEST = `${BUNDLE_DIR}/manifest.json`
+/** Always pack on push (local tar is fast; REST-per-file is the bottleneck). */
+const USE_BUNDLE_PACK = true
 
 export const Config = Schema.object({
   repoUrl: Schema.string().default(''),
@@ -55,7 +64,23 @@ async function nodeModules() {
     fs: (await import('node:fs')).default,
     path: (await import('node:path')).default,
     os: (await import('node:os')).default,
+    childProcess: await import('node:child_process'),
   }
+}
+
+function spawnOnce(command, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    import('node:child_process').then(({ spawn }) => {
+      const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], ...opts })
+      let stderr = ''
+      child.stderr?.on('data', (chunk) => { stderr += String(chunk) })
+      child.on('error', reject)
+      child.on('close', (code) => {
+        if (code === 0) resolve()
+        else reject(new Error(`${command} exited ${code}: ${stderr.slice(0, 240)}`))
+      })
+    }).catch(reject)
+  })
 }
 
 function home() {
@@ -736,6 +761,94 @@ async function runDiff(ctx, config) {
   }
 }
 
+// ---------- bundle pack (tar.gz) ----------
+
+async function writeSanitizedStaging(fs, pathMod, files, stagingRoot, onProgress) {
+  await fs.promises.rm(stagingRoot, { recursive: true, force: true })
+  await fs.promises.mkdir(stagingRoot, { recursive: true })
+  let done = 0
+  const total = files.length
+  for (const file of files) {
+    const rel = normalizeKey(file.key).replace(/^\/+/, '')
+    if (!rel || rel.includes('..')) continue
+    const dest = pathMod.join(stagingRoot, rel)
+    await fs.promises.mkdir(pathMod.dirname(dest), { recursive: true })
+    let content = await fs.promises.readFile(file.abs)
+    if (isTextPath(rel, content.length)) {
+      const text = content.toString('utf8')
+      const sanitized = sanitizeText(text)
+      if (sanitized !== text) content = Buffer.from(sanitized, 'utf8')
+    }
+    await fs.promises.writeFile(dest, content)
+    done += 1
+    if (onProgress && (done === total || done % 50 === 0)) onProgress(done, total)
+  }
+}
+
+async function createTarGz(stagingRoot, archivePath) {
+  await spawnOnce('tar', ['-czf', archivePath, '-C', stagingRoot, '.'])
+}
+
+async function extractTarGz(archivePath, destRoot) {
+  await fsMkdir(destRoot)
+  await spawnOnce('tar', ['-xzf', archivePath, '-C', destRoot])
+}
+
+async function fsMkdir(dir) {
+  const { fs } = await nodeModules()
+  await fs.promises.mkdir(dir, { recursive: true })
+}
+
+async function putBlob(call, slug, existing, repoPath, content, label) {
+  const sha = gitSha1('blob', content)
+  if (existing.get(repoPath) === sha) {
+    return { sha, uploaded: 0, entry: undefined }
+  }
+  await call(`/repos/${slug}/git/blobs`, {
+    method: 'POST',
+    body: { content: content.toString('base64'), encoding: 'base64' },
+    label,
+  })
+  return { sha, uploaded: 1, entry: { path: repoPath, mode: '100644', type: 'blob', sha } }
+}
+
+function bundlePaths(prefix) {
+  return {
+    archive: `${prefix}${BUNDLE_ARCHIVE}`,
+    manifest: `${prefix}${BUNDLE_MANIFEST}`,
+  }
+}
+
+function isBundlePath(prefix, remotePath) {
+  return remotePath === `${prefix}meta.json`
+    || remotePath.startsWith(`${prefix}${BUNDLE_DIR}/`)
+}
+
+async function commitTreeAndRef(call, slug, {
+  baseCommitSha, baseTreeSha, treeEntries, message, onStage, signal,
+}) {
+  throwIfAborted(signal)
+  if (treeEntries.length === 0) return { commitSha: baseCommitSha, noop: true }
+  onStage(72, 'tree')
+  const treeBody = baseTreeSha !== undefined
+    ? { base_tree: baseTreeSha, tree: treeEntries }
+    : { tree: treeEntries.filter((entry) => entry.sha !== null) }
+  const tree = await call(`/repos/${slug}/git/trees`, { method: 'POST', body: treeBody, label: 'create tree' })
+  throwIfAborted(signal)
+  onStage(86, 'commit')
+  const commit = baseCommitSha !== undefined
+    ? await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha, parents: [baseCommitSha] }, label: 'create commit' })
+    : await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha }, label: 'create commit' })
+  throwIfAborted(signal)
+  onStage(94, 'ref')
+  if (baseCommitSha !== undefined) {
+    await call(`/repos/${slug}/git/refs/heads/${BRANCH}`, { method: 'PATCH', body: { sha: commit.sha }, label: 'update ref' })
+  } else {
+    await call(`/repos/${slug}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${BRANCH}`, sha: commit.sha }, label: 'create ref' })
+  }
+  return { commitSha: commit.sha, noop: false }
+}
+
 // ---------- push via REST ----------
 
 /**
@@ -784,19 +897,31 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
   }
 
   const treeEntries = []
-  const localKeys = new Set(files.map((file) => prefix + normalizeKey(file.key)))
-  localKeys.add(metaPath)
+  const packed = USE_BUNDLE_PACK
+  const paths = bundlePaths(prefix)
+  const remoteHasBundle = [...existing.keys()].some((p) => p.startsWith(`${prefix}${BUNDLE_DIR}/`))
 
   let deleted = 0
-  // 1) Drop stale files under THIS machine namespace (unchecked items / removed skills, etc.)
-  for (const [remotePath] of existing) {
-    if (!remotePath.startsWith(prefix)) continue
-    if (!localKeys.has(remotePath)) {
+  // Under pack mode (or cleaning a pack snapshot): keep only meta + bundle/*, drop loose per-file leftovers.
+  if (packed || remoteHasBundle || cleanOnly) {
+    for (const [remotePath] of existing) {
+      if (!remotePath.startsWith(prefix)) continue
+      if (isBundlePath(prefix, remotePath)) continue
       treeEntries.push({ path: remotePath, mode: '100644', type: 'blob', sha: null })
       deleted += 1
     }
+  } else {
+    const localKeys = new Set(files.map((file) => prefix + normalizeKey(file.key)))
+    localKeys.add(metaPath)
+    for (const [remotePath] of existing) {
+      if (!remotePath.startsWith(prefix)) continue
+      if (!localKeys.has(remotePath)) {
+        treeEntries.push({ path: remotePath, mode: '100644', type: 'blob', sha: null })
+        deleted += 1
+      }
+    }
   }
-  // 2) Optional: purge pre-v1.3 root layout leftovers (anything not under machines/)
+
   let purgedLegacy = 0
   if (purgeLegacy) {
     for (const [remotePath] of existing) {
@@ -806,7 +931,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     }
   }
 
-  // Fast path for「清空仓快照」: deletions + meta only (no per-file hash/upload).
+  // Fast path for「清空仓快照」: deletions + meta only.
   if (cleanOnly) {
     onStage(40, 'clean', { done: deleted + purgedLegacy, total: deleted + purgedLegacy })
     let uploaded = 0
@@ -823,60 +948,108 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
       editionLabel: edition.label,
       pluginVersion,
       profile: dshDir().profile,
+      pack: remoteHasBundle || packed,
       cleanOnly: true,
     }
-    {
-      const content = Buffer.from(JSON.stringify(meta, null, 2), 'utf8')
-      const sha = gitSha1('blob', content)
-      if (existing.get(metaPath) !== sha) {
-        await call(`/repos/${slug}/git/blobs`, { method: 'POST', body: { content: content.toString('base64'), encoding: 'base64' }, label: 'meta blob' })
-        treeEntries.push({ path: metaPath, mode: '100644', type: 'blob', sha })
-        uploaded += 1
-      }
-    }
-    throwIfAborted(signal)
-    if (treeEntries.length === 0) {
-      onStage(100, 'done')
-      return {
-        ok: true, commit: baseCommitSha ? String(baseCommitSha).slice(0, 8) : undefined,
-        files: files.length, skipped, uploaded: 0, unchanged: files.length, deleted: 0, purgedLegacy: 0,
-        machine: machine.name, noop: true, cleanOnly: true,
-      }
-    }
-    onStage(72, 'tree')
-    const treeBody = baseTreeSha !== undefined
-      ? { base_tree: baseTreeSha, tree: treeEntries }
-      : { tree: treeEntries.filter((entry) => entry.sha !== null) }
-    const tree = await call(`/repos/${slug}/git/trees`, { method: 'POST', body: treeBody, label: 'create tree' })
-    throwIfAborted(signal)
-    onStage(86, 'commit')
-    const flags = [purgeLegacy ? 'purge-legacy' : '', 'clean'].filter(Boolean).join(',')
-    const message = `clean[${machine.name}] (${flags}) from DeepSeek Harness (${new Date().toISOString()})`
-    const commit = baseCommitSha !== undefined
-      ? await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha, parents: [baseCommitSha] }, label: 'create commit' })
-      : await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha }, label: 'create commit' })
-    throwIfAborted(signal)
-    onStage(94, 'ref')
-    if (baseCommitSha !== undefined) {
-      await call(`/repos/${slug}/git/refs/heads/${BRANCH}`, { method: 'PATCH', body: { sha: commit.sha }, label: 'update ref' })
-    } else {
-      await call(`/repos/${slug}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${BRANCH}`, sha: commit.sha }, label: 'create ref' })
-    }
+    const metaPut = await putBlob(call, slug, existing, metaPath, Buffer.from(JSON.stringify(meta, null, 2), 'utf8'), 'meta blob')
+    if (metaPut.entry) { treeEntries.push(metaPut.entry); uploaded += metaPut.uploaded }
+    const committed = await commitTreeAndRef(call, slug, {
+      baseCommitSha, baseTreeSha, treeEntries,
+      message: `clean[${machine.name}] (${[purgeLegacy ? 'purge-legacy' : '', 'clean'].filter(Boolean).join(',')}) from DeepSeek Harness (${new Date().toISOString()})`,
+      onStage, signal,
+    })
     onStage(100, 'done')
     return {
       ok: true,
-      commit: commit.sha.slice(0, 8),
-      files: files.length,
-      skipped,
-      uploaded,
-      unchanged: files.length,
-      deleted,
-      purgedLegacy,
-      machine: machine.name,
-      cleanOnly: true,
+      commit: committed.commitSha ? String(committed.commitSha).slice(0, 8) : undefined,
+      files: files.length, skipped, uploaded, unchanged: files.length,
+      deleted: committed.noop ? 0 : deleted, purgedLegacy: committed.noop ? 0 : purgedLegacy,
+      machine: machine.name, noop: committed.noop, cleanOnly: true,
     }
   }
 
+  // ---- Pack mode: stage → tar.gz → 1–2 blob uploads (vs thousands) ----
+  if (packed) {
+    onStage(18, 'pack', { done: 0, total: files.length })
+    const stagingRoot = path.join(os.tmpdir(), `${NS}-pack-${machine.id}-${Date.now()}`)
+    const archivePath = path.join(os.tmpdir(), `${NS}-pack-${machine.id}.tar.gz`)
+    let uploaded = 0
+    let unchanged = 0
+    try {
+      await writeSanitizedStaging(fs, path, files, stagingRoot, (done, total) => {
+        onStage(18 + Math.round((done / Math.max(1, total)) * 25), 'pack', { done, total })
+      })
+      throwIfAborted(signal)
+      onStage(48, 'pack')
+      await createTarGz(stagingRoot, archivePath)
+      const archiveBuf = await fs.promises.readFile(archivePath)
+      if (archiveBuf.length > MAX_BLOB_BYTES) {
+        throw new Error(`打包后超过 ${Math.round(MAX_BLOB_BYTES / 1024 / 1024)}MB（${Math.round(archiveBuf.length / 1024 / 1024)}MB），请减少同步项后再推`)
+      }
+      onStage(55, 'blobs', { done: 0, total: 1 })
+      const archPut = await putBlob(call, slug, existing, paths.archive, archiveBuf, 'bundle archive')
+      if (archPut.entry) { treeEntries.push(archPut.entry); uploaded += 1 }
+      else unchanged += 1
+
+      const manifest = {
+        format: 'tar.gz',
+        version: 1,
+        fileCount: files.length,
+        archiveBytes: archiveBuf.length,
+        archiveSha: archPut.sha,
+        createdAt: Date.now(),
+      }
+      const manPut = await putBlob(call, slug, existing, paths.manifest, Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'), 'bundle manifest')
+      if (manPut.entry) { treeEntries.push(manPut.entry); uploaded += manPut.uploaded }
+
+      const edition = await detectEdition()
+      const pluginVersion = await localPackageVersion(fs).catch(() => '0.0.0')
+      const meta = {
+        id: machine.id,
+        name: machine.name,
+        platform: `${os.platform()}-${os.arch()}`,
+        home: HOME_PLACEHOLDER,
+        items: files.length,
+        lastPushAt: Date.now(),
+        edition: edition.id,
+        editionLabel: edition.label,
+        pluginVersion,
+        profile: dshDir().profile,
+        pack: true,
+        packFormat: 'tar.gz',
+        packBytes: archiveBuf.length,
+      }
+      const metaPut = await putBlob(call, slug, existing, metaPath, Buffer.from(JSON.stringify(meta, null, 2), 'utf8'), 'meta blob')
+      if (metaPut.entry) { treeEntries.push(metaPut.entry); uploaded += metaPut.uploaded }
+
+      const flags = [purgeLegacy ? 'purge-legacy' : '', 'pack'].filter(Boolean).join(',')
+      const committed = await commitTreeAndRef(call, slug, {
+        baseCommitSha, baseTreeSha, treeEntries,
+        message: `sync[${machine.name}] pack ${files.length} files (${flags || 'pack'}) from DeepSeek Harness (${new Date().toISOString()})`,
+        onStage, signal,
+      })
+      onStage(100, 'done')
+      return {
+        ok: true,
+        commit: committed.commitSha ? String(committed.commitSha).slice(0, 8) : undefined,
+        files: files.length,
+        skipped,
+        uploaded: committed.noop ? 0 : uploaded,
+        unchanged: committed.noop ? files.length : unchanged,
+        deleted: committed.noop ? 0 : deleted,
+        purgedLegacy: committed.noop ? 0 : purgedLegacy,
+        machine: machine.name,
+        pack: true,
+        packBytes: archiveBuf.length,
+        noop: committed.noop,
+      }
+    } finally {
+      await fs.promises.rm(stagingRoot, { recursive: true, force: true }).catch(() => {})
+      await fs.promises.rm(archivePath, { force: true }).catch(() => {})
+    }
+  }
+
+  // ---- Legacy per-file push (disabled unless USE_BUNDLE_PACK=false) ----
   onStage(20, 'blobs', { done: 0, total: files.length })
   const shaCache = forceAll ? {} : await loadShaCache(fs)
   const nextCache = { ...shaCache }
@@ -895,14 +1068,12 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     const finishProgress = () => {
       done += 1
       const now = Date.now()
-      // Update every file for small sets; throttle to ~4Hz for huge trees so UI stays live.
       if (done === total || done <= 20 || done % 3 === 0 || now - lastProgressAt > 250) {
         lastProgressAt = now
         onStage(20 + Math.round((done / Math.max(1, total)) * 45), 'blobs', { done, total })
       }
     }
 
-    // Cache hit: remote already has this blob — never re-upload (forceAll only bypasses cache).
     if (sha && existing.get(norm) === sha) {
       finishProgress()
       return { unchanged: 1, uploaded: 0, entry: undefined, cacheKey, sha }
@@ -916,7 +1087,6 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     }
     sha = gitSha1('blob', content)
 
-    // Same content already on remote → skip create-blob (this is what made 清空极慢).
     if (existing.get(norm) === sha) {
       finishProgress()
       return { unchanged: 1, uploaded: 0, entry: undefined, cacheKey, sha }
@@ -963,59 +1133,26 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     pluginVersion,
     profile: dshDir().profile,
   }
-  {
-    const content = Buffer.from(JSON.stringify(meta, null, 2), 'utf8')
-    const sha = gitSha1('blob', content)
-    if (existing.get(metaPath) !== sha) {
-      await call(`/repos/${slug}/git/blobs`, { method: 'POST', body: { content: content.toString('base64'), encoding: 'base64' }, label: 'meta blob' })
-      treeEntries.push({ path: metaPath, mode: '100644', type: 'blob', sha })
-      uploaded += 1
-    }
-  }
+  const metaPut = await putBlob(call, slug, existing, metaPath, Buffer.from(JSON.stringify(meta, null, 2), 'utf8'), 'meta blob')
+  if (metaPut.entry) { treeEntries.push(metaPut.entry); uploaded += metaPut.uploaded }
 
-  throwIfAborted(signal)
-  if (treeEntries.length === 0) {
-    onStage(100, 'done')
-    return {
-      ok: true, commit: baseCommitSha ? String(baseCommitSha).slice(0, 8) : undefined,
-      files: files.length, skipped, uploaded: 0, unchanged, deleted: 0, purgedLegacy: 0,
-      machine: machine.name, noop: true,
-    }
-  }
-
-  onStage(72, 'tree')
-  // base_tree + sha:null entries deletes stale/legacy paths; new/changed blobs are added.
-  const treeBody = baseTreeSha !== undefined
-    ? { base_tree: baseTreeSha, tree: treeEntries }
-    : { tree: treeEntries.filter((entry) => entry.sha !== null) }
-  const tree = await call(`/repos/${slug}/git/trees`, { method: 'POST', body: treeBody, label: 'create tree' })
-
-  throwIfAborted(signal)
-  onStage(86, 'commit')
-  const flags = [purgeLegacy ? 'purge-legacy' : '', forceAll ? 'rebuild' : ''].filter(Boolean).join(',')
-  const message = `sync[${machine.name}] ${flags ? `(${flags}) ` : ''}from DeepSeek Harness (${new Date().toISOString()})`
-  const commit = baseCommitSha !== undefined
-    ? await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha, parents: [baseCommitSha] }, label: 'create commit' })
-    : await call(`/repos/${slug}/git/commits`, { method: 'POST', body: { message, tree: tree.sha }, label: 'create commit' })
-
-  throwIfAborted(signal)
-  onStage(94, 'ref')
-  if (baseCommitSha !== undefined) {
-    await call(`/repos/${slug}/git/refs/heads/${BRANCH}`, { method: 'PATCH', body: { sha: commit.sha }, label: 'update ref' })
-  } else {
-    await call(`/repos/${slug}/git/refs`, { method: 'POST', body: { ref: `refs/heads/${BRANCH}`, sha: commit.sha }, label: 'create ref' })
-  }
+  const committed = await commitTreeAndRef(call, slug, {
+    baseCommitSha, baseTreeSha, treeEntries,
+    message: `sync[${machine.name}] ${[purgeLegacy ? 'purge-legacy' : '', forceAll ? 'rebuild' : ''].filter(Boolean).join(',') || 'files'} from DeepSeek Harness (${new Date().toISOString()})`,
+    onStage, signal,
+  })
   onStage(100, 'done')
   return {
     ok: true,
-    commit: commit.sha.slice(0, 8),
+    commit: committed.commitSha ? String(committed.commitSha).slice(0, 8) : undefined,
     files: files.length,
     skipped,
-    uploaded,
-    unchanged,
-    deleted,
-    purgedLegacy,
+    uploaded: committed.noop ? 0 : uploaded,
+    unchanged: committed.noop ? unchanged : unchanged,
+    deleted: committed.noop ? 0 : deleted,
+    purgedLegacy: committed.noop ? 0 : purgedLegacy,
     machine: machine.name,
+    noop: committed.noop,
   }
 }
 
@@ -1040,8 +1177,27 @@ function legacyAltKey(normKey) {
   return undefined
 }
 
+async function downloadRawBlob(token, slug, repoPath, signal, label = 'download') {
+  const encoded = repoPath.split('/').map(encodeURIComponent).join('/')
+  const combined = combineSignals(timeoutSignal(REQUEST_TIMEOUT_MS, label), signal)
+  let raw
+  try {
+    raw = await fetch(`${API}/repos/${slug}/contents/${encoded}?ref=${BRANCH}`, {
+      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github.raw', 'user-agent': 'super-deepseek-harness-git' },
+      signal: combined,
+    })
+  } catch (error) {
+    if (signal?.aborted) throw makeAbortError()
+    if (isTimeoutError(error)) throw makeTimeoutError(label)
+    if (isAbortError(error)) throw makeAbortError()
+    throw error
+  }
+  if (!raw.ok) throw new Error(`GitHub API ${raw.status} @ ${label}`)
+  return Buffer.from(await raw.arrayBuffer())
+}
+
 async function runPull(ctx, config, token, onStage, sourceId, signal) {
-  const { fs, path } = await nodeModules()
+  const { fs, path, os } = await nodeModules()
   throwIfAborted(signal)
   await writeBackup(fs, { op: 'pull', configSnapshot: { repoUrl: config.repoUrl, accountLogin: config.accountLogin } })
   const slug = repoSlug(config.repoUrl)
@@ -1061,24 +1217,95 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
   const commit = await call(`/repos/${slug}/git/commits/${ref.object.sha}`)
   const full = new Map()
   await readTreeFlat(call, slug, commit.tree.sha, '', full)
-  // Map repo paths back to logical keys under the chosen source namespace.
-  // Only the machine-registry meta (machines/<id>/meta.json) is excluded —
-  // item files like .dsh/wb-market/meta.json must still restore.
+
+  const wanted = []
+  for (const item of enabled) {
+    for (const entry of item.entries) wanted.push({ entry, norm: normalizeKey(entry.key) })
+  }
+
+  const mapKeyToDest = (key) => {
+    let target
+    let sub = ''
+    for (const { entry, norm } of wanted) {
+      if (key === norm || key.startsWith(`${norm}/`)) { target = entry; sub = key.slice(norm.length); break }
+      const alt = legacyAltKey(norm)
+      if (alt !== undefined && (key === alt || key.startsWith(`${alt}/`))) { target = entry; sub = key.slice(alt.length); break }
+    }
+    if (target === undefined) return undefined
+    const dest = sub === '' ? target.from : `${target.from}/${sub}`
+    if (pathIsForbidden(dest) || pathIsForbidden(key) || sub === '') return undefined
+    return dest
+  }
+
+  // Pack snapshot path: one archive download + local extract.
+  const bundleArchivePath = srcPrefix ? `${srcPrefix}${BUNDLE_ARCHIVE}` : ''
+  if (bundleArchivePath && full.has(bundleArchivePath)) {
+    onStage(20, 'download', { done: 0, total: 1 })
+    const archiveBuf = await downloadRawBlob(token, slug, bundleArchivePath, signal, 'bundle archive')
+    onStage(40, 'unpack')
+    const tmpRoot = path.join(os.tmpdir(), `${NS}-pull-${Date.now()}`)
+    const archiveFile = path.join(tmpRoot, 'snapshot.tar.gz')
+    const extractRoot = path.join(tmpRoot, 'tree')
+    const actions = []
+    try {
+      await fs.promises.mkdir(extractRoot, { recursive: true })
+      await fs.promises.writeFile(archiveFile, archiveBuf)
+      await extractTarGz(archiveFile, extractRoot)
+      onStage(55, 'unpack')
+      const walk = async (dir, rel = '') => {
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true })
+        for (const ent of entries) {
+          const nextRel = rel ? `${rel}/${ent.name}` : ent.name
+          const fullPath = path.join(dir, ent.name)
+          if (ent.isDirectory()) await walk(fullPath, nextRel)
+          else if (ent.isFile()) {
+            const key = nextRel.replace(/^\.\//, '')
+            const dest = mapKeyToDest(key)
+            if (!dest) continue
+            let content = await fs.promises.readFile(fullPath)
+            if (isTextPath(key, content.length) && content.includes(HOME_PLACEHOLDER)) {
+              content = Buffer.from(unsanitizeText(content.toString('utf8')), 'utf8')
+            }
+            await fs.promises.mkdir(path.dirname(dest), { recursive: true })
+            await fs.promises.writeFile(dest, content)
+            actions.push(key)
+            if (actions.length % 50 === 0) onStage(55 + Math.min(40, Math.round(actions.length / 100)), 'unpack', { done: actions.length, total: actions.length })
+          }
+        }
+      }
+      await walk(extractRoot)
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true }).catch(() => {})
+    }
+    onStage(100, 'done')
+    const profileRestored = actions.some((key) => key === 'profile/package.json' || key.startsWith('profile/'))
+    let depsPlan
+    if (profileRestored) {
+      try { depsPlan = await analyzeProfileDeps(fs) } catch { /* optional */ }
+    }
+    return {
+      ok: true,
+      actions,
+      restartRequired: actions.length > 0,
+      source: sourceId ?? 'legacy',
+      profileRestored,
+      needsDepsInstall: Boolean(depsPlan?.packages?.some((p) => p.selectable)),
+      depsPlan,
+      pack: true,
+    }
+  }
+
+  // Legacy per-file restore.
   const registryMetaPath = `${srcPrefix}meta.json`
   const remote = new Map()
   for (const [repoPath, sha] of full) {
     if (repoPath === registryMetaPath) continue
+    if (repoPath.includes(`/${BUNDLE_DIR}/`)) continue
     const logical = srcPrefix ? (repoPath.startsWith(srcPrefix) ? repoPath.slice(srcPrefix.length) : null) : repoPath
     if (logical !== null && logical !== '') remote.set(logical, sha)
   }
   if (remote.size === 0) {
     throw new Error(sourceId ? `machine "${sourceId}" has no snapshot in the repository` : 'repository has no restorable files')
-  }
-
-  // Build enabled entry list (with legacy alternates).
-  const wanted = []
-  for (const item of enabled) {
-    for (const entry of item.entries) wanted.push({ entry, norm: normalizeKey(entry.key) })
   }
 
   const list = [...remote.keys()].filter((key) => {
@@ -1091,47 +1318,23 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
   let lastPullProgressAt = 0
   const pullResults = await mapPool(list, TRANSFER_CONCURRENCY, async (key) => {
     throwIfAborted(signal)
-    let target
-    let sub = ''
-    for (const { entry, norm } of wanted) {
-      if (key === norm || key.startsWith(`${norm}/`)) { target = entry; sub = key.slice(norm.length); break }
-      const alt = legacyAltKey(norm)
-      if (alt !== undefined && (key === alt || key.startsWith(`${alt}/`))) { target = entry; sub = key.slice(alt.length); break }
-    }
-    if (target === undefined) {
-      done += 1
-      return undefined
-    }
-    const dest = sub === '' ? target.from : `${target.from}/${sub}`
-    if (pathIsForbidden(dest) || sub === '') {
+    const dest = mapKeyToDest(key)
+    if (dest === undefined) {
       done += 1
       return undefined
     }
     const blobPath = srcPrefix ? `${srcPrefix}${key}` : key
-    const encoded = blobPath.split('/').map(encodeURIComponent).join('/')
-    const combined = combineSignals(timeoutSignal(REQUEST_TIMEOUT_MS, 'pull blob'), signal)
-    let raw
     try {
-      raw = await fetch(`${API}/repos/${slug}/contents/${encoded}?ref=${BRANCH}`, {
-        headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github.raw', 'user-agent': 'super-deepseek-harness-git' },
-        signal: combined,
-      })
-    } catch (error) {
-      if (signal?.aborted) throw makeAbortError()
-      if (isTimeoutError(error)) throw makeTimeoutError('pull blob')
-      if (isAbortError(error)) throw makeAbortError()
-      throw error
-    }
-    if (!raw.ok) {
+      let content = await downloadRawBlob(token, slug, blobPath, signal, 'pull blob')
+      if (isTextPath(key, content.length) && content.includes(HOME_PLACEHOLDER)) {
+        content = Buffer.from(unsanitizeText(content.toString('utf8')), 'utf8')
+      }
+      await fs.promises.mkdir(path.dirname(dest), { recursive: true })
+      await fs.promises.writeFile(dest, content)
+    } catch {
       done += 1
       return undefined
     }
-    let content = Buffer.from(await raw.arrayBuffer())
-    if (isTextPath(key, content.length) && content.includes(HOME_PLACEHOLDER)) {
-      content = Buffer.from(unsanitizeText(content.toString('utf8')), 'utf8')
-    }
-    await fs.promises.mkdir(path.dirname(dest), { recursive: true })
-    await fs.promises.writeFile(dest, content)
     done += 1
     const now = Date.now()
     if (done === total || done <= 20 || done % 3 === 0 || now - lastPullProgressAt > 250) {
