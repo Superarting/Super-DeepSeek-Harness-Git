@@ -30,7 +30,7 @@ window.__ModuleLoader__.load({
     const DICTS = {
       en: {
         nav: 'GitHub sync',
-        intro: 'Back up this machine\'s DeepSeek Harness setup to your private GitHub repo. Multi-machine safe: each PC keeps its own snapshot namespace. Works on official and community (DSH NEXT) builds.',
+        intro: 'Sync this machine\'s sessions, memory, plugins and profile to your private GitHub repo — restore on another PC (official or DSH NEXT) and continue. Each machine has its own snapshot namespace.',
         account: 'GitHub account',
         notSignedIn: 'Not signed in',
         signIn: 'Sign in',
@@ -135,7 +135,7 @@ window.__ModuleLoader__.load({
       },
       zh: {
         nav: 'GitHub 同步',
-        intro: '把本机 DeepSeek Harness 配置备份到你的私有 GitHub 仓库。多机互不覆盖（每台机器独立命名空间）。兼容官网版与社区版（DSH NEXT）。',
+        intro: '把本机会话、记忆、插件与配置同步到私有 GitHub；另一台电脑（官网版或 DSH NEXT）可还原后继续聊。每台机器独立命名空间，互不覆盖。',
         account: 'GitHub 账户',
         notSignedIn: '未登录',
         signIn: '登录',

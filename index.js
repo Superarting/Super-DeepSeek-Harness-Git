@@ -1,20 +1,17 @@
 /**
  * Host half of the Super-DeepSeek-Harness Git bundle.
  *
- * Owns the sync engine. Snapshots the enabled sync items (profile files,
- * skills, plugin data stores, sessions, auto-discovered ~/.dsh entries) into
- * a local staging tree, then commits them to the user's private GitHub
- * repository **through the GitHub REST API** (git data endpoints):
+ * Product goal: mirror one machine's DeepSeek Harness setup (sessions / memory /
+ * plugins / profile) to a private GitHub repo so another machine — official or
+ * community (DSH NEXT) — can restore and continue the same work.
  *
- *   base commit → tree(per-file SHA-1) → commit → update ref
+ * Engine: GitHub REST git-data API (not git smart-HTTP), so corporate networks
+ * that block github.com git but allow api.github.com still work.
  *
- * This bypasses the git smart-HTTP protocol on github.com, which corporate
- * networks commonly block while api.github.com stays reachable.
- *
- * v1.4+ pack mode: files are staged, compressed to machines/<id>/bundle/snapshot.tar.gz,
- * and uploaded as 1–3 Git blobs instead of one API call per file. Pull detects the
- * archive and extracts locally. Legacy per-file snapshots remain readable.
- * Files / archives >80 MiB are skipped or rejected (REST blob limit).
+ * v1.4+ pack mode: stage → tar.gz volume(s) under machines/<id>/bundle/, upload
+ * a few blobs (not one API call per file). Volumes stay small enough that
+ * base64 JSON bodies are accepted by GitHub (≈12MB/part; auto-resplit on 400).
+ * Pull extracts all parts. Legacy per-file snapshots remain readable.
  * The token lives in the DSH credential store.
  */
 
@@ -35,8 +32,12 @@ const BACKUP_DIR = `${NS}/backups`
 const BACKUP_MAX = 20
 const API = 'https://api.github.com'
 const MAX_BLOB_BYTES = 80 * 1024 * 1024
-/** Soft ceiling for each pack volume (headroom under GitHub blob limit). */
-const PACK_PART_MAX_BYTES = 70 * 1024 * 1024
+/**
+ * Max compressed bytes per pack volume.
+ * GitHub create-blob sends base64 inside JSON (~4/3 size). Bodies near 50–90MB
+ * often return bare HTTP 400 with an empty body — so keep volumes small.
+ */
+const PACK_PART_MAX_BYTES = 12 * 1024 * 1024
 const DISCOVER_MAX = 40
 /** Concurrent GitHub blob upload/download workers (keeps API usable without hammering). */
 const TRANSFER_CONCURRENCY = 4
@@ -335,9 +336,20 @@ function buildItems() {
   files('channel-pack', 'plugin-data', '渠道包状态(不含账本)', ['.dsh/channel-pack/state.json', '.dsh/channel-pack/auto-checkin.json'])
   files('wb-market', 'plugin-data', 'WorkBuddy 专家配置', ['.dsh/wb-market/experts', '.dsh/wb-market/meta.json'])
   items.push({
-    id: 'sessions', group: 'sessions', label: '会话历史(聊天记录)', enabledDefault: true,
-    entries: [{ from: `${dir}/sessions`, key: 'sessions', filter: (p) => p.endsWith('.zstd') || p.endsWith('.json') }],
+    id: 'sessions', group: 'sessions', label: '会话历史(聊天记录/记忆载体)', enabledDefault: true,
+    entries: [{
+      from: `${dir}/sessions`,
+      key: 'sessions',
+      // Keep transcript formats used by official + community builds.
+      filter: (p) => /\.(zstd|json|jsonl|jsonl\.zstd)$/i.test(p) || /session\.(v\d+\.)?jsonl(\.zstd)?$/i.test(p),
+    }],
   })
+  files('session-archive', 'sessions', '会话归档', ['.dsh/dsh-session-archive'], false)
+  files('desktop-prefs', 'profile', '桌面偏好(语言/窗口外设置)', [
+    '.dsh/desktop-locale.json',
+    '.dsh/desktop-preferences.json',
+    '.dsh/desktop-preferences-extra.json',
+  ])
   return items
 }
 
@@ -595,13 +607,25 @@ function gh(token, outerSignal) {
         await abortableSleep(waitMs, outerSignal)
         continue
       }
-      const hint = (response.status === 404 || response.status === 403)
-        ? '(请检查令牌:Repository access 已选此仓库,且 Contents 为 Read and write；若频繁 403 可能触发了 API 限流)'
-        : ''
-      throw new Error(`GitHub API ${response.status} @ ${label}: ${text.slice(0, 160)} ${hint}`)
+      let hint = ''
+      if (response.status === 404 || response.status === 403) {
+        hint = '(请检查令牌:Repository access 已选此仓库,且 Contents 为 Read and write；若频繁 403 可能触发了 API 限流)'
+      } else if (response.status === 400 || response.status === 413) {
+        hint = '(请求体过大或格式无效；打包分卷会自动拆更小后重试)'
+      }
+      const detail = (text || '').trim() || '(empty body)'
+      const err = new Error(`GitHub API ${response.status} @ ${label}: ${detail.slice(0, 200)} ${hint}`)
+      if (response.status === 400 || response.status === 413) err.code = 'GITHUB_PAYLOAD'
+      throw err
     }
   }
   return call
+}
+
+function isPayloadTooLargeError(error) {
+  if (error?.code === 'GITHUB_PAYLOAD') return true
+  const msg = String(error?.message ?? error ?? '')
+  return /API 400|API 413|payload|too large|request entity|empty body|请求体过大/i.test(msg)
 }
 
 function abortableSleep(ms, signal) {
@@ -869,12 +893,95 @@ async function putBlob(call, slug, existing, repoPath, content, label) {
   if (existing.get(repoPath) === sha) {
     return { sha, uploaded: 0, entry: undefined }
   }
+  if (content.length > PACK_PART_MAX_BYTES) {
+    const err = new Error(`blob ${Math.round(content.length / 1024 / 1024)}MB exceeds pack part limit`)
+    err.code = 'GITHUB_PAYLOAD'
+    throw err
+  }
   await call(`/repos/${slug}/git/blobs`, {
     method: 'POST',
     body: { content: content.toString('base64'), encoding: 'base64' },
     label,
   })
   return { sha, uploaded: 1, entry: { path: repoPath, mode: '100644', type: 'blob', sha } }
+}
+
+/**
+ * Upload pack volumes; on 400/too-large automatically re-split the failing volume
+ * and continue so a single oversized part cannot abort the whole sync.
+ */
+async function uploadPackVolumesResilient({
+  call, slug, existing, prefix, volumes, treeEntries, stagingRoot, workDir, fs, pathMod, onStage, signal,
+}) {
+  const queue = volumes.map((v, i) => ({ buf: v.buf, files: v.files, tag: `up${i}` }))
+  const partMeta = []
+  let uploaded = 0
+  let unchanged = 0
+  let partIndex = 0
+  const totalHint = Math.max(queue.length, 1)
+
+  const relOf = (file) => normalizeKey(file.key).replace(/^\/+/, '')
+  const rebuild = async (subset, tag) => {
+    const archivePath = pathMod.join(workDir, `${tag}.tar.gz`)
+    const listFile = pathMod.join(workDir, `${tag}.list`)
+    const rels = subset.map(relOf).filter(Boolean)
+    await createTarGzFromList(stagingRoot, archivePath, listFile, rels)
+    return fs.promises.readFile(archivePath)
+  }
+
+  while (queue.length > 0) {
+    throwIfAborted(signal)
+    const vol = queue.shift()
+    if (!vol.files?.length) continue
+
+    if (vol.buf.length > PACK_PART_MAX_BYTES) {
+      if (vol.files.length <= 1) {
+        throw new Error(`「${relOf(vol.files[0])}」压缩后仍超过 ${Math.round(PACK_PART_MAX_BYTES / 1024 / 1024)}MB，请取消勾选该大文件/技能后重试`)
+      }
+      const mid = Math.ceil(vol.files.length / 2)
+      const leftFiles = vol.files.slice(0, mid)
+      const rightFiles = vol.files.slice(mid)
+      queue.unshift(
+        { buf: await rebuild(leftFiles, `${vol.tag}L`), files: leftFiles, tag: `${vol.tag}L` },
+        { buf: await rebuild(rightFiles, `${vol.tag}R`), files: rightFiles, tag: `${vol.tag}R` },
+      )
+      continue
+    }
+
+    // Always use partNNN names — resilient to mid-flight resplit; pull reads manifest.paths.
+    const repoRel = partArchiveRel(partIndex)
+    const repoPath = `${prefix}${repoRel}`
+
+    try {
+      const put = await putBlob(call, slug, existing, repoPath, vol.buf, `bundle part ${partIndex + 1}`)
+      if (put.entry) { treeEntries.push(put.entry); uploaded += 1 }
+      else unchanged += 1
+      partMeta.push({
+        path: repoRel,
+        sha: put.sha,
+        bytes: vol.buf.length,
+        fileCount: vol.files.length,
+      })
+      partIndex += 1
+      onStage(55 + Math.min(14, Math.round((partIndex / Math.max(totalHint, partIndex)) * 14)), 'blobs', {
+        done: partIndex, total: Math.max(totalHint, partIndex + queue.length),
+      })
+    } catch (error) {
+      if (isPayloadTooLargeError(error) && vol.files.length > 1) {
+        const mid = Math.ceil(vol.files.length / 2)
+        const leftFiles = vol.files.slice(0, mid)
+        const rightFiles = vol.files.slice(mid)
+        queue.unshift(
+          { buf: await rebuild(leftFiles, `${vol.tag}a`), files: leftFiles, tag: `${vol.tag}a` },
+          { buf: await rebuild(rightFiles, `${vol.tag}b`), files: rightFiles, tag: `${vol.tag}b` },
+        )
+        continue
+      }
+      throw error
+    }
+  }
+
+  return { partMeta, uploaded, unchanged }
 }
 
 function bundlePaths(prefix) {
@@ -1052,10 +1159,18 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
         (done, total) => onStage(40 + Math.round((done / Math.max(1, total)) * 12), 'pack', { done, total }),
       )
       throwIfAborted(signal)
-      const totalBytes = volumes.reduce((n, v) => n + v.buf.length, 0)
-      const partRels = volumes.map((_, i) => (volumes.length === 1 ? BUNDLE_ARCHIVE : partArchiveRel(i)))
-      const keepBundle = new Set(partRels.map((rel) => `${prefix}${rel}`).concat([`${prefix}${BUNDLE_MANIFEST}`]))
-      // Drop obsolete volumes (e.g. old single archive or extra parts).
+      onStage(55, 'blobs', { done: 0, total: volumes.length })
+      const up = await uploadPackVolumesResilient({
+        call, slug, existing, prefix, volumes, treeEntries,
+        stagingRoot, workDir: workRoot, fs, pathMod: path, onStage, signal,
+      })
+      uploaded += up.uploaded
+      unchanged += up.unchanged
+      const partMeta = up.partMeta
+      const totalBytes = partMeta.reduce((n, p) => n + (p.bytes || 0), 0)
+
+      const keepBundle = new Set(partMeta.map((p) => `${prefix}${p.path}`).concat([`${prefix}${BUNDLE_MANIFEST}`]))
+      // Also drop legacy single-archive name if we now use parts.
       for (const [remotePath] of existing) {
         if (!remotePath.startsWith(`${prefix}${BUNDLE_DIR}/`)) continue
         if (keepBundle.has(remotePath)) continue
@@ -1063,30 +1178,14 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
         deleted += 1
       }
 
-      onStage(55, 'blobs', { done: 0, total: volumes.length })
-      const partMeta = []
-      for (let i = 0; i < volumes.length; i += 1) {
-        throwIfAborted(signal)
-        const repoPath = `${prefix}${partRels[i]}`
-        const put = await putBlob(call, slug, existing, repoPath, volumes[i].buf, `bundle part ${i + 1}/${volumes.length}`)
-        if (put.entry) { treeEntries.push(put.entry); uploaded += 1 }
-        else unchanged += 1
-        partMeta.push({
-          path: partRels[i],
-          sha: put.sha,
-          bytes: volumes[i].buf.length,
-          fileCount: volumes[i].files.length,
-        })
-        onStage(55 + Math.round(((i + 1) / volumes.length) * 12), 'blobs', { done: i + 1, total: volumes.length })
-      }
-
       const manifest = {
-        format: volumes.length === 1 ? 'tar.gz' : 'tar.gz.parts',
+        format: 'tar.gz.parts',
         version: 2,
         fileCount: files.length,
         archiveBytes: totalBytes,
         parts: partMeta,
         createdAt: Date.now(),
+        purpose: 'dsh-cross-machine-session-plugin-sync',
       }
       const manPut = await putBlob(call, slug, existing, paths.manifest, Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'), 'bundle manifest')
       if (manPut.entry) { treeEntries.push(manPut.entry); uploaded += manPut.uploaded }
@@ -1107,15 +1206,15 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
         pack: true,
         packFormat: manifest.format,
         packBytes: totalBytes,
-        packParts: volumes.length,
+        packParts: partMeta.length,
       }
       const metaPut = await putBlob(call, slug, existing, metaPath, Buffer.from(JSON.stringify(meta, null, 2), 'utf8'), 'meta blob')
       if (metaPut.entry) { treeEntries.push(metaPut.entry); uploaded += metaPut.uploaded }
 
-      const flags = [purgeLegacy ? 'purge-legacy' : '', `pack×${volumes.length}`].filter(Boolean).join(',')
+      const flags = [purgeLegacy ? 'purge-legacy' : '', `pack×${partMeta.length}`].filter(Boolean).join(',')
       const committed = await commitTreeAndRef(call, slug, {
         baseCommitSha, baseTreeSha, treeEntries,
-        message: `sync[${machine.name}] pack ${files.length} files / ${volumes.length} vol (${flags}) from DeepSeek Harness (${new Date().toISOString()})`,
+        message: `sync[${machine.name}] pack ${files.length} files / ${partMeta.length} vol (${flags}) from DeepSeek Harness (${new Date().toISOString()})`,
         onStage, signal,
       })
       onStage(100, 'done')
@@ -1131,7 +1230,7 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
         machine: machine.name,
         pack: true,
         packBytes: totalBytes,
-        packParts: volumes.length,
+        packParts: partMeta.length,
         noop: committed.noop,
       }
     } finally {
