@@ -35,12 +35,14 @@ const BACKUP_DIR = `${NS}/backups`
 const BACKUP_MAX = 20
 const API = 'https://api.github.com'
 const MAX_BLOB_BYTES = 80 * 1024 * 1024
+/** Soft ceiling for each pack volume (headroom under GitHub blob limit). */
+const PACK_PART_MAX_BYTES = 70 * 1024 * 1024
 const DISCOVER_MAX = 40
 /** Concurrent GitHub blob upload/download workers (keeps API usable without hammering). */
 const TRANSFER_CONCURRENCY = 4
 const REQUEST_TIMEOUT_MS = 90_000
 const SHA_CACHE_FILE = `${NS}/sha-cache.json`
-/** Pack many files into one tar.gz so push/pull is ~1–3 API calls instead of thousands. */
+/** Pack many files into tar.gz volume(s) so push/pull is a few API calls instead of thousands. */
 const BUNDLE_DIR = 'bundle'
 const BUNDLE_ARCHIVE = `${BUNDLE_DIR}/snapshot.tar.gz`
 const BUNDLE_MANIFEST = `${BUNDLE_DIR}/manifest.json`
@@ -789,9 +791,72 @@ async function createTarGz(stagingRoot, archivePath) {
   await spawnOnce('tar', ['-czf', archivePath, '-C', stagingRoot, '.'])
 }
 
+async function createTarGzFromList(stagingRoot, archivePath, listFile, relPaths) {
+  const { fs } = await nodeModules()
+  await fs.promises.writeFile(listFile, relPaths.map((p) => p.replace(/^\.\//, '')).join('\n') + '\n', 'utf8')
+  await spawnOnce('tar', ['-czf', archivePath, '-C', stagingRoot, '-T', listFile])
+}
+
 async function extractTarGz(archivePath, destRoot) {
   await fsMkdir(destRoot)
   await spawnOnce('tar', ['-xzf', archivePath, '-C', destRoot])
+}
+
+function partArchiveRel(index) {
+  return `${BUNDLE_DIR}/snapshot.part${String(index).padStart(3, '0')}.tar.gz`
+}
+
+/**
+ * Build one or more tar.gz buffers, each <= maxBytes.
+ * Stages once; splits the file list recursively when a volume is too large.
+ */
+async function buildPackVolumes(fs, pathMod, files, stagingRoot, workDir, maxBytes, onProgress) {
+  const relOf = (file) => normalizeKey(file.key).replace(/^\/+/, '')
+  const packSubset = async (subset, tag) => {
+    const archivePath = pathMod.join(workDir, `${tag}.tar.gz`)
+    const listFile = pathMod.join(workDir, `${tag}.list`)
+    const rels = subset.map(relOf).filter(Boolean)
+    if (rels.length === 0) return Buffer.alloc(0)
+    await createTarGzFromList(stagingRoot, archivePath, listFile, rels)
+    return fs.promises.readFile(archivePath)
+  }
+
+  const fit = async (subset, tag) => {
+    const buf = await packSubset(subset, tag)
+    if (buf.length <= maxBytes) return [{ buf, files: subset }]
+    if (subset.length <= 1) {
+      const name = subset[0] ? relOf(subset[0]) : '?'
+      throw new Error(`单文件「${name}」打包后仍超过 ${Math.round(maxBytes / 1024 / 1024)}MB，请取消勾选该项`)
+    }
+    const mid = Math.ceil(subset.length / 2)
+    const left = await fit(subset.slice(0, mid), `${tag}a`)
+    const right = await fit(subset.slice(mid), `${tag}b`)
+    return [...left, ...right]
+  }
+
+  // Prefer size-balanced first cut so we rarely recurse deep.
+  const targetRaw = Math.max(8 * 1024 * 1024, Math.floor(maxBytes * 1.6))
+  const batches = []
+  let batch = []
+  let batchSize = 0
+  for (const file of files) {
+    if (batch.length > 0 && batchSize + file.size > targetRaw) {
+      batches.push(batch)
+      batch = []
+      batchSize = 0
+    }
+    batch.push(file)
+    batchSize += file.size
+  }
+  if (batch.length) batches.push(batch)
+
+  const volumes = []
+  for (let i = 0; i < batches.length; i += 1) {
+    const fitted = await fit(batches[i], `vol${i}`)
+    volumes.push(...fitted)
+    if (onProgress) onProgress(i + 1, batches.length)
+  }
+  return volumes
 }
 
 async function fsMkdir(dir) {
@@ -968,35 +1033,59 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
     }
   }
 
-  // ---- Pack mode: stage → tar.gz → 1–2 blob uploads (vs thousands) ----
+  // ---- Pack mode: stage → tar.gz volume(s) → few blob uploads (vs thousands) ----
   if (packed) {
     onStage(18, 'pack', { done: 0, total: files.length })
-    const stagingRoot = path.join(os.tmpdir(), `${NS}-pack-${machine.id}-${Date.now()}`)
-    const archivePath = path.join(os.tmpdir(), `${NS}-pack-${machine.id}.tar.gz`)
+    const workRoot = path.join(os.tmpdir(), `${NS}-pack-${machine.id}-${Date.now()}`)
+    const stagingRoot = path.join(workRoot, 'stage')
     let uploaded = 0
     let unchanged = 0
     try {
+      await fs.promises.mkdir(workRoot, { recursive: true })
       await writeSanitizedStaging(fs, path, files, stagingRoot, (done, total) => {
-        onStage(18 + Math.round((done / Math.max(1, total)) * 25), 'pack', { done, total })
+        onStage(18 + Math.round((done / Math.max(1, total)) * 20), 'pack', { done, total })
       })
       throwIfAborted(signal)
-      onStage(48, 'pack')
-      await createTarGz(stagingRoot, archivePath)
-      const archiveBuf = await fs.promises.readFile(archivePath)
-      if (archiveBuf.length > MAX_BLOB_BYTES) {
-        throw new Error(`打包后超过 ${Math.round(MAX_BLOB_BYTES / 1024 / 1024)}MB（${Math.round(archiveBuf.length / 1024 / 1024)}MB），请减少同步项后再推`)
+      onStage(40, 'pack')
+      const volumes = await buildPackVolumes(
+        fs, path, files, stagingRoot, workRoot, PACK_PART_MAX_BYTES,
+        (done, total) => onStage(40 + Math.round((done / Math.max(1, total)) * 12), 'pack', { done, total }),
+      )
+      throwIfAborted(signal)
+      const totalBytes = volumes.reduce((n, v) => n + v.buf.length, 0)
+      const partRels = volumes.map((_, i) => (volumes.length === 1 ? BUNDLE_ARCHIVE : partArchiveRel(i)))
+      const keepBundle = new Set(partRels.map((rel) => `${prefix}${rel}`).concat([`${prefix}${BUNDLE_MANIFEST}`]))
+      // Drop obsolete volumes (e.g. old single archive or extra parts).
+      for (const [remotePath] of existing) {
+        if (!remotePath.startsWith(`${prefix}${BUNDLE_DIR}/`)) continue
+        if (keepBundle.has(remotePath)) continue
+        treeEntries.push({ path: remotePath, mode: '100644', type: 'blob', sha: null })
+        deleted += 1
       }
-      onStage(55, 'blobs', { done: 0, total: 1 })
-      const archPut = await putBlob(call, slug, existing, paths.archive, archiveBuf, 'bundle archive')
-      if (archPut.entry) { treeEntries.push(archPut.entry); uploaded += 1 }
-      else unchanged += 1
+
+      onStage(55, 'blobs', { done: 0, total: volumes.length })
+      const partMeta = []
+      for (let i = 0; i < volumes.length; i += 1) {
+        throwIfAborted(signal)
+        const repoPath = `${prefix}${partRels[i]}`
+        const put = await putBlob(call, slug, existing, repoPath, volumes[i].buf, `bundle part ${i + 1}/${volumes.length}`)
+        if (put.entry) { treeEntries.push(put.entry); uploaded += 1 }
+        else unchanged += 1
+        partMeta.push({
+          path: partRels[i],
+          sha: put.sha,
+          bytes: volumes[i].buf.length,
+          fileCount: volumes[i].files.length,
+        })
+        onStage(55 + Math.round(((i + 1) / volumes.length) * 12), 'blobs', { done: i + 1, total: volumes.length })
+      }
 
       const manifest = {
-        format: 'tar.gz',
-        version: 1,
+        format: volumes.length === 1 ? 'tar.gz' : 'tar.gz.parts',
+        version: 2,
         fileCount: files.length,
-        archiveBytes: archiveBuf.length,
-        archiveSha: archPut.sha,
+        archiveBytes: totalBytes,
+        parts: partMeta,
         createdAt: Date.now(),
       }
       const manPut = await putBlob(call, slug, existing, paths.manifest, Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'), 'bundle manifest')
@@ -1016,16 +1105,17 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
         pluginVersion,
         profile: dshDir().profile,
         pack: true,
-        packFormat: 'tar.gz',
-        packBytes: archiveBuf.length,
+        packFormat: manifest.format,
+        packBytes: totalBytes,
+        packParts: volumes.length,
       }
       const metaPut = await putBlob(call, slug, existing, metaPath, Buffer.from(JSON.stringify(meta, null, 2), 'utf8'), 'meta blob')
       if (metaPut.entry) { treeEntries.push(metaPut.entry); uploaded += metaPut.uploaded }
 
-      const flags = [purgeLegacy ? 'purge-legacy' : '', 'pack'].filter(Boolean).join(',')
+      const flags = [purgeLegacy ? 'purge-legacy' : '', `pack×${volumes.length}`].filter(Boolean).join(',')
       const committed = await commitTreeAndRef(call, slug, {
         baseCommitSha, baseTreeSha, treeEntries,
-        message: `sync[${machine.name}] pack ${files.length} files (${flags || 'pack'}) from DeepSeek Harness (${new Date().toISOString()})`,
+        message: `sync[${machine.name}] pack ${files.length} files / ${volumes.length} vol (${flags}) from DeepSeek Harness (${new Date().toISOString()})`,
         onStage, signal,
       })
       onStage(100, 'done')
@@ -1040,12 +1130,12 @@ async function runPush(ctx, config, token, onStage, opts = {}) {
         purgedLegacy: committed.noop ? 0 : purgedLegacy,
         machine: machine.name,
         pack: true,
-        packBytes: archiveBuf.length,
+        packBytes: totalBytes,
+        packParts: volumes.length,
         noop: committed.noop,
       }
     } finally {
-      await fs.promises.rm(stagingRoot, { recursive: true, force: true }).catch(() => {})
-      await fs.promises.rm(archivePath, { force: true }).catch(() => {})
+      await fs.promises.rm(workRoot, { recursive: true, force: true }).catch(() => {})
     }
   }
 
@@ -1237,21 +1327,54 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
     return dest
   }
 
-  // Pack snapshot path: one archive download + local extract.
+  // Pack snapshot: single archive or multi-part volumes (+ manifest).
+  const bundleManifestPath = srcPrefix ? `${srcPrefix}${BUNDLE_MANIFEST}` : ''
   const bundleArchivePath = srcPrefix ? `${srcPrefix}${BUNDLE_ARCHIVE}` : ''
-  if (bundleArchivePath && full.has(bundleArchivePath)) {
-    onStage(20, 'download', { done: 0, total: 1 })
-    const archiveBuf = await downloadRawBlob(token, slug, bundleArchivePath, signal, 'bundle archive')
-    onStage(40, 'unpack')
+  const hasPack = Boolean(
+    (bundleManifestPath && full.has(bundleManifestPath))
+    || (bundleArchivePath && full.has(bundleArchivePath))
+    || [...full.keys()].some((p) => srcPrefix && p.startsWith(`${srcPrefix}${BUNDLE_DIR}/snapshot.part`)),
+  )
+  if (hasPack && srcPrefix) {
+    let partRels = []
+    if (bundleManifestPath && full.has(bundleManifestPath)) {
+      try {
+        const rawMan = await downloadRawBlob(token, slug, bundleManifestPath, signal, 'bundle manifest')
+        const man = JSON.parse(rawMan.toString('utf8'))
+        if (Array.isArray(man.parts) && man.parts.length > 0) {
+          partRels = man.parts.map((p) => p.path).filter(Boolean)
+        } else if (man.format === 'tar.gz') {
+          partRels = [BUNDLE_ARCHIVE]
+        }
+      } catch { /* fall through to path sniffing */ }
+    }
+    if (partRels.length === 0) {
+      if (full.has(bundleArchivePath)) partRels = [BUNDLE_ARCHIVE]
+      else {
+        partRels = [...full.keys()]
+          .filter((p) => p.startsWith(`${srcPrefix}${BUNDLE_DIR}/snapshot.part`) && p.endsWith('.tar.gz'))
+          .map((p) => p.slice(srcPrefix.length))
+          .sort()
+      }
+    }
+    if (partRels.length === 0) throw new Error('pack snapshot missing archive parts')
+
+    onStage(20, 'download', { done: 0, total: partRels.length })
     const tmpRoot = path.join(os.tmpdir(), `${NS}-pull-${Date.now()}`)
-    const archiveFile = path.join(tmpRoot, 'snapshot.tar.gz')
     const extractRoot = path.join(tmpRoot, 'tree')
     const actions = []
     try {
       await fs.promises.mkdir(extractRoot, { recursive: true })
-      await fs.promises.writeFile(archiveFile, archiveBuf)
-      await extractTarGz(archiveFile, extractRoot)
-      onStage(55, 'unpack')
+      for (let i = 0; i < partRels.length; i += 1) {
+        throwIfAborted(signal)
+        const repoPath = `${srcPrefix}${partRels[i]}`
+        const archiveBuf = await downloadRawBlob(token, slug, repoPath, signal, `bundle part ${i + 1}/${partRels.length}`)
+        const archiveFile = path.join(tmpRoot, `part-${i}.tar.gz`)
+        await fs.promises.writeFile(archiveFile, archiveBuf)
+        onStage(20 + Math.round(((i + 0.5) / partRels.length) * 25), 'download', { done: i + 1, total: partRels.length })
+        await extractTarGz(archiveFile, extractRoot)
+        onStage(45 + Math.round(((i + 1) / partRels.length) * 20), 'unpack', { done: i + 1, total: partRels.length })
+      }
       const walk = async (dir, rel = '') => {
         const entries = await fs.promises.readdir(dir, { withFileTypes: true })
         for (const ent of entries) {
@@ -1269,7 +1392,7 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
             await fs.promises.mkdir(path.dirname(dest), { recursive: true })
             await fs.promises.writeFile(dest, content)
             actions.push(key)
-            if (actions.length % 50 === 0) onStage(55 + Math.min(40, Math.round(actions.length / 100)), 'unpack', { done: actions.length, total: actions.length })
+            if (actions.length % 50 === 0) onStage(70 + Math.min(25, Math.round(actions.length / 100)), 'unpack', { done: actions.length, total: actions.length })
           }
         }
       }
@@ -1292,6 +1415,7 @@ async function runPull(ctx, config, token, onStage, sourceId, signal) {
       needsDepsInstall: Boolean(depsPlan?.packages?.some((p) => p.selectable)),
       depsPlan,
       pack: true,
+      packParts: partRels.length,
     }
   }
 
