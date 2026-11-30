@@ -39,7 +39,6 @@ const MAX_BLOB_BYTES = 2 * 1024 * 1024 * 1024
  * Oversized single files are split into raw chunks instead of failing.
  */
 const PACK_PART_MAX_BYTES = 12 * 1024 * 1024
-const BUNDLE_CHUNKS_DIR = `${BUNDLE_DIR}/chunks`
 const DISCOVER_MAX = 40
 /** Concurrent GitHub blob upload/download workers (keeps API usable without hammering). */
 const TRANSFER_CONCURRENCY = 4
@@ -49,6 +48,7 @@ const SHA_CACHE_FILE = `${NS}/sha-cache.json`
 const BUNDLE_DIR = 'bundle'
 const BUNDLE_ARCHIVE = `${BUNDLE_DIR}/snapshot.tar.gz`
 const BUNDLE_MANIFEST = `${BUNDLE_DIR}/manifest.json`
+const BUNDLE_CHUNKS_DIR = `${BUNDLE_DIR}/chunks`
 /** Always pack on push (local tar is fast; REST-per-file is the bottleneck). */
 const USE_BUNDLE_PACK = true
 
